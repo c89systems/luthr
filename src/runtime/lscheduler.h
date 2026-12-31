@@ -13,6 +13,7 @@ typedef struct LuaExecutionSlot LuaExecutionSlot;
 #ifndef LUA_SPAWN_SPARE_LIMIT
 #define LUA_SPAWN_SPARE_LIMIT (64u * 1024u * 1024u)
 #endif
+#define LUA_SPAWN_STACK_LIMIT (4 * BASIC_STACK_SIZE)
 typedef struct LuaCarrier LuaCarrier;
 
 typedef struct LuaSchedulerConfig {

@@ -508,7 +508,14 @@ static void *run(void *context) {
         "v,n=s.gsub('abc','.','x',0); assert(v=='abc' and n==0); "
         "v,n=s.gsub('abc','z','%'); assert(v=='abc' and n==0); "
         "v,n=s.gsub('a1 b2','(%a)(%d)',{a='X',b='Y'}); assert(v=='X Y' and "
-        "n==2)");
+        "n==2); "
+        "for round=1,3 do "
+        "  for i=1,16 do "
+        "    local key=s.char(64+i); local p='^'..key..':(payload%d+)$'; "
+        "    assert(s.match(key..':payload42',p)=='payload42'); "
+        "    assert(s.match('?:payload42',p)==nil) "
+        "  end; collectgarbage('collect') "
+        "end");
   } else if (strstr(test->mode, "errors") != NULL) {
     execute(state,
             "for _,p in ipairs({'%','[','[a','(','a)','%1','%b','%f.'}) do "

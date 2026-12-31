@@ -456,7 +456,8 @@ static int resumedetached (LuaTaskRoot *task, int nargs, int *results) {
       L->policy == NULL && L->ci == &L->base_ci && L->top.p == L->stack.p + 1 &&
       L->openupval == NULL && L->tbclist.p == L->stack.p &&
       L->native_roots == NULL && L->call_bytes <= LUA_ALLOC_MAX &&
-      L->stack_last.p - L->stack.p <= 4 * BASIC_STACK_SIZE;
+      L->stack_last.p - L->stack.p <= LUA_SPAWN_STACK_LIMIT &&
+      L->allocation == NULL && L->storage_bytes == 0;
   }
   lua_unlock(L);
   return status;

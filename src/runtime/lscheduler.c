@@ -3004,11 +3004,12 @@ static void spawnlimits (LuaScheduler *s) {
                  LUA_SPAWN_SPARE_LIMIT <= 64u * 1024u * 1024u,
                  "spawn reserve exceeds its memory budget");
   size_t stride = luaCT_stackstride();
-  /* A reusable coroutine has an empty value stack and a bounded frame
-  ** list. Include both, plus the largest supported string cache. */
-  size_t entry = stride + sizeof(LuaScheduledTask) + sizeof(LX) + LUA_ALLOC_MAX +
-    luaE_stackbytes(4 * BASIC_STACK_SIZE) + luaE_stringcachebytes(LUA_HOST_REGISTRY_FIELDS) +
-    LUA_REGISTRY_FIELDS * sizeof(LuaRegistryField);
+  unsigned fields = LUA_HOST_REGISTRY_FIELDS > LUA_REGISTRY_FIELDS
+                  ? LUA_HOST_REGISTRY_FIELDS : LUA_REGISTRY_FIELDS;
+  /* Growing the value stack leaves its embedded backing in the coroutine. */
+  size_t entry = stride + sizeof(LuaScheduledTask) + LUA_ALLOC_MAX +
+    luaE_inlinebytes(luaE_managedcapacity()) +
+    luaE_stackbytes(LUA_SPAWN_STACK_LIMIT) + luaE_stringcachebytes(fields);
   unsigned entries = stride != 0 ? cast_uint(LUA_SPAWN_SPARE_LIMIT / entry) : 0;
   s->batch_stacks = entries >= LUA_FIBER_STACK_BATCH * 2;
   if (s->batch_stacks) entries -= LUA_FIBER_STACK_BATCH - 1;

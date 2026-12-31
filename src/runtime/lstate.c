@@ -641,15 +641,22 @@ l_sinline void inheritthread (lua_State *L, lua_State *thread, int unpublished) 
 /* The stack gate protects the borrower. A completed host call may still
 ** have reachable results or a suspended continuation. Transfer only the
 ** cache, never its live allocations or any stack-relative observations. */
+_Static_assert(LUA_HOST_STRING_CACHE == 0 || LUA_HOST_STRING_CACHE == 1,
+               "host string cache retention must be 0 or 1");
+
 void luaE_returnhostcache (lua_State *L) {
-  global_State *g = G(L);
   LuaStringCache *cache = L->strcache;
-  lua_assert(L->host_cache && g->host_strings == NULL);
+  lua_assert(L->host_cache && G(L)->host_strings == NULL);
   if (cache != NULL) {
+#if LUA_HOST_STRING_CACHE
     cache->native_string_epoch = 0;
     cache->chunks[0].epoch = cache->chunks[1].epoch = 0;
     L->strcache = NULL;
-    g->host_strings = cache;
+    G(L)->host_strings = cache;
+#else
+    L->strcache = NULL;
+    freestrcache(L, cache);
+#endif
   }
   luaE_returnhostpages(L);
 }

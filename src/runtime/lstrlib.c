@@ -965,7 +965,12 @@ static const char *match (MatchState *ms, const char *s, const char *p) {
 
 /* A short greedy pattern can try its first path without recursive calls.
 ** The plan never contains pointers into a Lua string or locale tables. */
-enum { PLAN_BYTES = 64, PLAN_STEPS = 16, PLAN_CACHE = 8 };
+#ifndef LUA_PATTERN_PLAN_CACHE
+#define LUA_PATTERN_PLAN_CACHE 8
+#endif
+_Static_assert(LUA_PATTERN_PLAN_CACHE >= 0 && LUA_PATTERN_PLAN_CACHE <= 8,
+               "pattern plan cache must be between 0 and 8");
+enum { PLAN_BYTES = 64, PLAN_STEPS = 16 };
 enum { PLAN_BYTE, PLAN_LITERAL, PLAN_STAR, PLAN_PLUS, PLAN_END,
        PLAN_OPEN, PLAN_CLOSE, PLAN_POSITION };
 
@@ -1043,21 +1048,26 @@ static void compilepattern (PatternPlan *plan, const char *p, size_t len) {
 /* This leaf borrows carrier TLS only until the plan has been copied. Cache
 ** the bytes themselves so neither GC nor changing Lua states needs a hook. */
 static l_noipa void patternplan (PatternPlan *plan, const char *p, size_t len) {
+#if LUA_PATTERN_PLAN_CACHE
   static __thread struct {
     PatternPlan plan;
     unsigned char len;
     char bytes[PLAN_BYTES];
-  } cache[PLAN_CACHE];
+  } cache[LUA_PATTERN_PLAN_CACHE];
   unsigned slot;
   plan->count = 0;
   if (len == 0 || len > PLAN_BYTES) return;
-  slot = (cast_uint(len) + cast_uchar(p[len / 2]) * 3u) % PLAN_CACHE;
+  slot = (cast_uint(len) + cast_uchar(p[len / 2]) * 3u) % LUA_PATTERN_PLAN_CACHE;
   if (cache[slot].len != len || memcmp(cache[slot].bytes, p, len) != 0) {
     compilepattern(&cache[slot].plan, p, len);
     memcpy(cache[slot].bytes, p, len);
     cache[slot].len = cast_byte(len);
   }
   *plan = cache[slot].plan;
+#else
+  plan->count = 0;
+  if (len != 0 && len <= PLAN_BYTES) compilepattern(plan, p, len);
+#endif
 }
 
 /* The compiler accepts only single-byte exclusions as bracket atoms. */

@@ -5,6 +5,7 @@
 #include <ldo.h>
 #include <lgc.h>
 #include <lmempage.h>
+#include <lstackapi.h>
 #include <lstate.h>
 #include <lstring.h>
 #include <ltable.h>
@@ -265,7 +266,8 @@ static void publish_batches(lua_State *L, int generational) {
 
 struct startup_allocator {
   size_t requests, fail_at, live;
-  int deny_cache, denied_cache;
+  size_t denied_size;
+  int denied_cache;
 };
 
 static void *startup_alloc(void *argument, void *old, size_t old_size,
@@ -277,8 +279,7 @@ static void *startup_alloc(void *argument, void *old, size_t old_size,
     free(old);
     return NULL;
   }
-  if (test->deny_cache && size == luaE_stringcachebytes(LUA_REGISTRY_FIELDS) +
-                                      sizeof(LuaAllocBlock)) {
+  if (size == test->denied_size) {
     test->denied_cache++;
     return NULL;
   }
@@ -357,6 +358,63 @@ static void check_moving_names(lua_State *L, lua_State *owner) {
   lua_pop(owner, 1);
 }
 
+static void check_recent_name(lua_State *L, lua_State *owner) {
+  char buffers[32][24];
+  char *first = buffers[0], *moved = NULL;
+  const char name[] = "relocated-c-string";
+  lua_pushlstring(owner, name, sizeof(name) - 1);
+  lua_gc(L, LUA_GCCOLLECT);
+  require(luaX_trysharedread(owner));
+  require(owner->strcache != NULL);
+  memcpy(first, name, sizeof(name));
+  for (size_t i = 1; i < sizeof(buffers) / sizeof(*buffers); i++) {
+    char *buffer = buffers[i];
+    if (luaS_cstringset(first) != luaS_cstringset(buffer)) {
+      moved = buffer;
+      memcpy(moved, name, sizeof(name));
+      break;
+    }
+  }
+  require(moved != NULL);
+  TString *original = luaS_borrowcstring(owner, first);
+  require(original != NULL && strcmp(getstr(original), name) == 0);
+  require(owner->strcache->entries[luaS_cstringset(moved)][0] == 0);
+#if LUA_RECENT_STRING_HINT
+  require(owner->strcache->recent == original);
+#endif
+  require(luaS_borrowcstring(owner, moved) == original);
+  require(owner->strcache->entries[luaS_cstringset(moved)][0] != 0);
+  luaX_leavesharedread(owner);
+  lua_pop(owner, 1);
+  lua_gc(L, LUA_GCCOLLECT);
+  moved[0] = 'R';
+  require(strcmp(lua_pushstring(owner, moved), "Relocated-c-string") == 0);
+  lua_pop(owner, 1);
+}
+
+static void host_string_reserve(lua_State *L, int generational) {
+  lua_gc(L, generational ? LUA_GCGEN : LUA_GCINC);
+  lua_State *first = lua_newthread(L);
+  if (!luaE_hostinline(first)) return;
+  require(first->host_cache);
+  require(strcmp(lua_pushstring(first, "old host input"), "old host input") == 0);
+  lua_pop(first, 1);
+  require(luaL_loadstring(first, "return 43") == LUA_OK);
+  LuaStringCache *cache = first->strcache;
+  require(cache != NULL);
+  int results;
+  require(lua_resume(first, NULL, 0, &results) == LUA_OK);
+  require(results == 1 && lua_tointeger(first, -1) == 43);
+  require(!first->host_cache && first->strcache == NULL);
+  require(G(L)->host_strings == (LUA_HOST_STRING_CACHE ? cache : NULL));
+  lua_pop(L, 1);
+  lua_gc(L, LUA_GCCOLLECT);
+  lua_State *second = lua_newthread(L);
+  require(second->host_cache && G(L)->host_strings == NULL);
+  require(second->strcache == (LUA_HOST_STRING_CACHE ? cache : NULL));
+  require(strcmp(lua_pushstring(second, "new host input"), "new host input") == 0);
+}
+
 static void check_cached_results(lua_State *L, lua_State *owner) {
   static const char sources[][8] = {"0aQ\0xd1", "0aR\0xd1", "2aQ\0xd3"};
   static const char reversed[] = "dx\0Qa";
@@ -420,21 +478,22 @@ static void invalidate_string_cache(int generational) {
   owner = lua_newthread(L);
   require(owner->strcache == NULL);
   initial_size = luaE_threadsize(owner);
+  size_t cache_bytes = luaE_stringcachebytes(luaE_hostinline(owner)
+    ? LUA_HOST_REGISTRY_FIELDS : LUA_REGISTRY_FIELDS);
   memset(source, 'a', sizeof(source) - 1);
   source[sizeof(source) - 1] = '\0';
-  test.deny_cache = 1;
+  test.denied_size = cache_bytes + sizeof(LuaAllocBlock);
   require(strcmp(lua_pushstring(owner, source), source) == 0);
   require(test.denied_cache == 1 && owner->strcache == NULL);
   require(luaE_threadsize(owner) == initial_size);
   lua_pop(owner, 1);
-  test.deny_cache = 0;
+  test.denied_size = 0;
   for (int i = 0; i < 3; i++) {
     uint64_t epoch;
     const char *value = lua_pushstring(owner, source);
     require(strcmp(value, source) == 0);
     require(owner->strcache != NULL &&
-            luaE_threadsize(owner) ==
-                initial_size + luaE_stringcachebytes(LUA_REGISTRY_FIELDS));
+            luaE_threadsize(owner) == initial_size + cache_bytes);
     size_t len;
     require(lua_tolstring(owner, -1, &len) == value &&
             len == sizeof(source) - 1);
@@ -459,6 +518,7 @@ static void invalidate_string_cache(int generational) {
   lua_pop(owner, 1);
   check_cached_spans(L, owner);
   check_moving_names(L, owner);
+  check_recent_name(L, owner);
   check_cached_results(L, owner);
   lua_pop(L, 1);
   lua_gc(L, LUA_GCCOLLECT);
@@ -774,6 +834,12 @@ int main(int argc, char **argv) {
     free(objects);
     lua_close(L);
     invalidate_string_cache(strcmp(argv[1], "string_cache_generational") == 0);
+    return 0;
+  }
+  if (strncmp(argv[1], "host_string_reserve_", 20) == 0) {
+    free(objects);
+    host_string_reserve(L, strcmp(argv[1], "host_string_reserve_generational") == 0);
+    lua_close(L);
     return 0;
   }
   if (strncmp(argv[1], "byte_strings_", 13) == 0) {

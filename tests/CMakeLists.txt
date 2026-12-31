@@ -157,7 +157,7 @@ foreach(case IN ITEMS fairness parallel retained_fairness no_requests early_incr
     native_loop_unary_without_slot native_loop_rebind
     native_loop_result_without_slot native_loop_result_gc native_loop_result_counted native_sequence_without_slot
     parked cancel_parked idle_notifications local_spawn_cache private_spawn_cache
-    spawn_bursts spawn_idle_reclaim spawn_parallel_idle_reclaim spawn_handoff local_children
+    spawn_bursts spawn_backing_budget spawn_idle_reclaim spawn_parallel_idle_reclaim spawn_handoff local_children
     detached_early_wake detached_saved_wake native_recall_after_idle timed_native_recall
     native_recall_late_peer parallel_native_recall_late_peer standby_carriers
     worker_creation_failure worker_block_failure worker_creation_shutdown idle_affinity destroy_while_reaping metadata_progress
@@ -424,7 +424,8 @@ luthr_c99_test(gc_directory_test luthr_static)
 target_link_options(gc_directory_test PRIVATE -Wl,--wrap=luaM_flushdebt -Wl,--wrap=luaD_shrinkstack
   -Wl,--wrap=luaA_beginlock -Wl,--wrap=luaSC_notifygc)
 foreach(case IN ITEMS forward remembered notice publish_incremental publish_generational
-    string_cache_incremental string_cache_generational byte_strings_incremental
+    string_cache_incremental string_cache_generational host_string_reserve_incremental
+    host_string_reserve_generational byte_strings_incremental
     byte_strings_generational string_startup trim_incremental trim_generational
     storage_incremental storage_generational)
   add_test(NAME gc_directory_${case} COMMAND gc_directory_test ${case})

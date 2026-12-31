@@ -906,6 +906,7 @@ static int payload_method(lua_State *L) {
 }
 
 static void check_first_payloads(lua_State *L, int pair, int collector) {
+  enum { WARMUP = 64, SAMPLE = 256 };
   int top = lua_gettop(L), n, growth[2], start = 0;
   lua_State *held[3];
   require(luaL_newmetatable(L, "first_payload"));
@@ -915,20 +916,21 @@ static void check_first_payloads(lua_State *L, int pair, int collector) {
   lua_setfield(L, -2, "__index");
   lua_pop(L, 1);
   lua_gc(L, LUA_GCCOLLECT);
-  for (int i = 0; i < 96; ++i) {
-    /* Compare two short groups after warming the same size classes. */
-    if (i == 64 || i == 80) {
+  for (int i = 0; i < WARMUP + 2 * SAMPLE; ++i) {
+    /* Allow a collection with or without the idle host string backing. */
+    if (i == WARMUP || i == WARMUP + SAMPLE) {
       lua_gc(L, LUA_GCCOLLECT);
-      if (i == 80)
+      if (i == WARMUP + SAMPLE)
         lua_gc(L, LUA_GCSTOP);
       start = heap_bytes(L);
     }
     lua_State *co = lua_newthread(L);
+    int payload = i < 3 ? i : 3 + (i - 3) % 253;
     require(lua_rawgeti(co, LUA_REGISTRYINDEX, pair) == LUA_TFUNCTION);
     lua_createtable(co, 1, 1);
     for (int j = 0; j < 6; ++j) {
       lua_createtable(co, 1, 0);
-      *(unsigned char *)lua_newuserdatauv(co, 32, 0) = (unsigned char)i;
+      *(unsigned char *)lua_newuserdatauv(co, 32, 0) = (unsigned char)payload;
       lua_rawseti(co, -2, 1);
       if (j != 5)
         lua_pop(co, 1);
@@ -940,18 +942,22 @@ static void check_first_payloads(lua_State *L, int pair, int collector) {
     if (i < 3)
       held[i] = co;
     else {
-      require(n == 2 && lua_tointeger(co, 1) == i &&
+      require(n == 2 && lua_tointeger(co, 1) == payload &&
               lua_tointeger(co, 2) == 47);
       lua_pop(co, 2);
       lua_pop(L, 1);
     }
-    if (i == 79 || i == 95)
-      growth[i == 95] = heap_bytes(L) - start;
+    if (i + 1 == WARMUP + SAMPLE || i + 1 == WARMUP + 2 * SAMPLE)
+      growth[i + 1 == WARMUP + 2 * SAMPLE] = heap_bytes(L) - start;
   }
   lua_gc(L, LUA_GCRESTART);
   require(growth[1] > 0);
-  if (collector == LUA_GCGEN)
+  if (collector == LUA_GCGEN) {
+    if (growth[0] >= growth[1])
+      fprintf(stderr, "host heap growth was %d bytes running and %d stopped\n",
+              growth[0], growth[1]);
     require(growth[0] < growth[1]);
+  }
   lua_gc(L, LUA_GCCOLLECT);
   for (int i = 0; i < 3; ++i) {
     int index = i == 0 ? 1 : -1;

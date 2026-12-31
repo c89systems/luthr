@@ -1225,7 +1225,11 @@ static void registry_field_snapshots(lua_State *L) {
   char name[sizeof(registry_field_name)];
   lua_settop(L, 0);
   lua_pushvalue(L, LUA_REGISTRYINDEX);
+  /* Keep the VM cache on one host stack while another runs on a provider. */
+  lua_State *loan = lua_newthread(L);
   reader.child = lua_newthread(L);
+  if (luaE_hostinline(reader.child))
+    require(loan->host_cache && !reader.child->host_cache);
   require(pthread_barrier_init(&reader.admitted, NULL, 2) == 0);
   require(pthread_create(&thread, NULL, read_registry_fields, &reader) == 0);
   for (unsigned i = 0; i < REGISTRY_FIELD_ROUNDS; ++i) {
@@ -1242,6 +1246,15 @@ static void registry_field_snapshots(lua_State *L) {
   }
   require(pthread_join(thread, NULL) == 0);
   require(pthread_barrier_destroy(&reader.admitted) == 0);
+  unsigned fields = luaE_hostinline(reader.child) ? LUA_HOST_REGISTRY_FIELDS
+                                                 : LUA_REGISTRY_FIELDS;
+  require(reader.child->strcache != NULL &&
+          reader.child->strcache->registry_mask + 1 == fields);
+  lua_State *ordinary = lua_newthread(loan);
+  lua_pushstring(ordinary, registry_field_name);
+  lua_pop(ordinary, 1);
+  require(!luaE_hostinline(ordinary) && ordinary->strcache != NULL &&
+          ordinary->strcache->registry_mask + 1 == LUA_REGISTRY_FIELDS);
 
   memcpy(name, registry_field_name, sizeof(name));
   check_registry_field(reader.child, name, REGISTRY_FIELD_ROUNDS - 1);
@@ -1258,12 +1271,12 @@ static void registry_field_snapshots(lua_State *L) {
   require(luaX_trysharedread(reader.child));
   TValue cached;
   int found = luaA_cachedregistryfield(reader.child, name, &cached);
-  require(found == (LUA_REGISTRY_FIELDS != 0));
+  require(found == (fields != 0));
   Table *second = found && ttistable(&cached) ? hvalue(&cached) : NULL;
   require(!found || second != NULL);
   name[sizeof(name) - 2] = 'a';
   found = luaA_cachedregistryfield(reader.child, name, &cached);
-  require(found == (LUA_REGISTRY_FIELDS >= 2));
+  require(found == (fields >= 2));
   require(!found || (ttistable(&cached) && hvalue(&cached) != second));
   luaX_leavesharedread(reader.child);
   name[sizeof(name) - 2] = 'b';

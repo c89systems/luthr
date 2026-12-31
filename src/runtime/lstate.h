@@ -140,6 +140,12 @@ enum { LUA_FIELD_HINTS = 8 };
 #ifndef LUA_HOST_REGISTRY_FIELDS
 #define LUA_HOST_REGISTRY_FIELDS 16
 #endif
+#ifndef LUA_HOST_STRING_CACHE
+#define LUA_HOST_STRING_CACHE 1
+#endif
+#ifndef LUA_RECENT_STRING_HINT
+#define LUA_RECENT_STRING_HINT 1
+#endif
 #ifndef LUA_REGISTRY_REFERENCE_HINTS
 #define LUA_REGISTRY_REFERENCE_HINTS 1
 #endif
@@ -215,7 +221,9 @@ typedef struct LuaStringCache {
   LuaLoadedChunk chunks[2];  /* last text and binary chunk, respectively */
   uint64_t native_string_epoch;
   TString *native_string;  /* weak shared result, writable only with LSTR_RECYCLE */
+#if LUA_RECENT_STRING_HINT
   TString *recent;  /* short C string from a new address row, weak under epoch */
+#endif
   unsigned registry_mask;  /* count minus one, UINT_MAX when disabled */
 } LuaStringCache;
 

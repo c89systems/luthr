@@ -257,10 +257,13 @@ admission is closed. Nested callbacks on the same carrier share the current
 invocation policy. Foreign entries use the options copied at registration or
 snapshot the runtime defaults at entry when registration used NULL options.
 
-Zero or one for `entry_limit` retains one coroutine and admits one outer
-call at a time. With a larger limit, concurrent callers of one registration
-can run the same closure on separate coroutines in the same VM. The runtime
-adds stacks on demand and retains them until the registration is freed.
+Zero or one for `entry_limit` admits one outer call at a time. With a
+larger limit, concurrent callers of one registration can run the same
+closure on separate coroutines in the same VM. The runtime adds stacks on
+demand. [Idle stack retention](runtime-contract.md#runtime-cache-policy)
+is bounded separately by `LUA_CALLBACK_STACK_SPARES`. Overflow stacks,
+oversized stacks and stacks with private allocator leases are released
+for collection on return. At zero, every execution stack is released.
 The scheduler's callback limit bounds outer foreign calls across registrations.
 By default, the scheduler admits two outer calls per managed slot. A provider
 keeps its admission while marshalling or waiting in native code. A second

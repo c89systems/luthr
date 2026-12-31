@@ -630,12 +630,16 @@ l_sinline unsigned shortstringset (const char *str, size_t len) {
 
 l_sinline void resetentries (LuaStringCache *cache, uint64_t epoch) {
   memset(cache->entries, 0, sizeof(cache->entries));
+#if LUA_RECENT_STRING_HINT
   cache->recent = NULL;
+#endif
   cache->epoch = epoch;
 }
 
 _Static_assert(_Alignof(LuaStringCache) >= _Alignof(LuaRegistryField),
                "registry field alignment");
+_Static_assert(LUA_RECENT_STRING_HINT == 0 || LUA_RECENT_STRING_HINT == 1,
+               "recent string hint must be 0 or 1");
 _Static_assert(LUA_REGISTRY_FIELDS >= 0 && LUA_REGISTRY_FIELDS <= 4 &&
                LUA_HOST_REGISTRY_FIELDS >= 0 && LUA_HOST_REGISTRY_FIELDS <= 16 &&
                (LUA_REGISTRY_FIELDS & (LUA_REGISTRY_FIELDS - 1)) == 0 &&
@@ -645,10 +649,9 @@ _Static_assert(LUA_REGISTRY_FIELDS >= 0 && LUA_REGISTRY_FIELDS <= 4 &&
 static uintptr_t *stringcacherow (lua_State *L, unsigned set) {
   LuaStringCache *cache = L->strcache;
   if (l_unlikely(cache == NULL)) {
-    /* Registered stacks perform host field lookups concurrently. Give
-    ** each one the host hint capacity without enlarging ordinary stacks. */
-    unsigned fields = L->callback_active ? LUA_HOST_REGISTRY_FIELDS
-                                         : LUA_REGISTRY_FIELDS;
+    /* A host entry keeps its role while another stack holds the cache loan. */
+    unsigned fields = luaE_hostinline(L) || L->callback_owner != NULL
+                    ? LUA_HOST_REGISTRY_FIELDS : LUA_REGISTRY_FIELDS;
     cache = cast(LuaStringCache *, luaM_tryalloc(L, luaE_stringcachebytes(fields)));
     if (cache == NULL) return NULL;
     cache->epoch = 0;
@@ -782,10 +785,12 @@ l_sinline __attribute__((always_inline)) TString *borrowshort (
     if (cache->epoch != g->strcache_epoch)
       resetentries(cache, g->strcache_epoch);
     set = cstring ? luaS_cstringset(str) : shortstringset(str, len);
+#if LUA_RECENT_STRING_HINT
     /* A new row suggests the source has moved. Overwriting the candidate
     ** on every mutation of a fixed buffer would require another cache
     ** line transfer without improving hits at that address. */
     if (cstring && cache->entries[set][0] == 0) cache->recent = result;
+#endif
     rememberstring(L, set, result, !cstring && memchr(str, 0, len) != NULL);
   }
   return result;
@@ -906,6 +911,7 @@ TString *luaS_borrowcstring (lua_State *L, const char *str) {
       TString *result = cachedname(row, str, LUA_NATIVE_WORK_SLICE);
       if (result != NULL) return result;
     }
+#if LUA_RECENT_STRING_HINT
     else if (cache->recent != NULL) {
       /* Warm a new address row when the same short input moved. */
       TString *recent = cache->recent;
@@ -914,6 +920,7 @@ TString *luaS_borrowcstring (lua_State *L, const char *str) {
         return recent;
       }
     }
+#endif
   }
   while (len <= LUAI_MAXSHORTLEN && str[len] != '\0') len++;
   if (len > LUAI_MAXSHORTLEN) return NULL;

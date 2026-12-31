@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "private/aligned.h"
 #include "private/require.h"
+#include <ldo.h>
 #include <errno.h>
 #include <lapi.h>
 #include <lauxlib.h>
@@ -41,6 +42,7 @@ struct fixture {
   uintptr_t spare_pages[16];
   uintptr_t array_storage;
   size_t array_storage_bytes;
+  size_t warm_spawn_bytes;
   const void *metatable_under_edit;
   unsigned finalizer_sampled, finalizer_resume;
   unsigned native_callback_done;
@@ -4357,6 +4359,59 @@ static void spawn_handoff(struct fixture *f) {
   finish(f);
 }
 
+static size_t retained_spawn_bytes(LuaScheduler *s) {
+  require(pthread_mutex_lock(&s->mutex) == 0);
+  require(pthread_mutex_lock(&s->stack_mutex) == 0);
+  size_t bytes = s->stack_reserve.remaining * s->stack_reserve.stride;
+  for (unsigned i = 0; i < s->idle_stack_count; i++)
+    bytes += s->idle_stacks[i].mapping_size;
+  for (unsigned i = 0; i <= s->config.slots; i++) {
+    LuaScheduledTask *task = i == s->config.slots ? s->spare
+                                                  : s->slots[i].idle_spawns;
+    for (; task != NULL; task = task->next) {
+      bytes += sizeof(*task) + task->fiber.stack.mapping_size;
+      if (task->root.thread != NULL)
+        bytes += (size_t)luaE_threadsize(task->root.thread);
+    }
+  }
+  require(pthread_mutex_unlock(&s->stack_mutex) == 0);
+  require(pthread_mutex_unlock(&s->mutex) == 0);
+  return bytes;
+}
+
+static int warm_spawn_backing(lua_State *L) {
+  lua_pushstring(L, "retired child string cache");
+  lua_pop(L, 1);
+  lua_lock(L);
+  require(luaD_reallocstack(L, LUA_SPAWN_STACK_LIMIT - 10, 0));
+  if (L->call_bytes == 0)
+    require(luaE_extendCI(L, 0) != NULL);
+  if (L->call_bytes <= LUA_ALLOC_MAX / 2)
+    require(luaE_extendCI(L, 0) != NULL);
+  require(L->call_bytes <= LUA_ALLOC_MAX && L->strcache != NULL);
+  fixture->warm_spawn_bytes = luaCT_stackstride() + sizeof(LuaScheduledTask) +
+    (size_t)luaE_threadsize(L) - luaC_taskrootbytes(L);
+  lua_unlock(L);
+  return 0;
+}
+
+static void spawn_backing_budget(struct fixture *f) {
+  init(f, 1);
+  lua_gc(f->main, LUA_GCSTOP);
+  managed(f->main, "warm_spawn_backing", warm_spawn_backing);
+  submit(f, 0,
+         "local done=coroutine.channel(1); coroutine.spawn(function() "
+         "  warm_spawn_backing(); done:send(42) end); return (done:recv())",
+         0);
+  require(collect(f, 0) == 42);
+  await_spawn_retirement(f);
+  require(retained_spawn_bytes(&f->scheduler) <= LUA_SPAWN_SPARE_LIMIT);
+  require(f->warm_spawn_bytes != 0);
+  if (f->warm_spawn_bytes > LUA_SPAWN_SPARE_LIMIT)
+    require(!f->scheduler.local_spawn_limit && !f->scheduler.shared_spawn_limit);
+  finish(f);
+}
+
 static void spawn_bursts(struct fixture *f) {
   init(f, 1);
   f->scheduler.config.quantum_polls = 0;
@@ -4387,21 +4442,13 @@ static void spawn_bursts(struct fixture *f) {
   require(collect(f, 0) == 42);
   require(luaSC_submitted(&f->scheduler) == 1537);
   await_spawn_retirement(f);
+  lua_gc(f->main, LUA_GCSTOP);
+  lua_gc(f->main, LUA_GCCOLLECT);
   require(pthread_mutex_lock(&f->scheduler.mutex) == 0);
   require(pthread_mutex_lock(&f->scheduler.stack_mutex) == 0);
   require(f->scheduler.spare_count <= f->scheduler.shared_spawn_limit);
   require(f->scheduler.slots[0].idle_spawn_count <= f->scheduler.local_spawn_limit);
   require(f->scheduler.idle_stack_count <= f->scheduler.idle_stack_limit);
-  size_t mappings = f->scheduler.stack_reserve.remaining *
-                    f->scheduler.stack_reserve.stride;
-  for (LuaScheduledTask *task = f->scheduler.spare; task != NULL; task = task->next)
-    mappings += task->fiber.stack.mapping_size;
-  for (LuaScheduledTask *task = f->scheduler.slots[0].idle_spawns;
-       task != NULL; task = task->next)
-    mappings += task->fiber.stack.mapping_size;
-  for (unsigned i = 0; i < f->scheduler.idle_stack_count; i++)
-    mappings += f->scheduler.idle_stacks[i].mapping_size;
-  require(mappings <= LUA_SPAWN_SPARE_LIMIT);
   if (f->scheduler.shared_spawn_limit && f->scheduler.local_spawn_limit)
     require(f->scheduler.spare_count > 0);
   if (LUA_SPAWN_SPARE_LIMIT == 0)
@@ -4411,6 +4458,7 @@ static void spawn_bursts(struct fixture *f) {
             f->scheduler.stack_reserve.remaining == 0);
   require(pthread_mutex_unlock(&f->scheduler.stack_mutex) == 0);
   require(pthread_mutex_unlock(&f->scheduler.mutex) == 0);
+  require(retained_spawn_bytes(&f->scheduler) <= LUA_SPAWN_SPARE_LIMIT);
   finish(f);
   require(f->scheduler.spare == NULL && f->scheduler.spare_count == 0 &&
           f->scheduler.idle_stack_count == 0 &&
@@ -6442,6 +6490,8 @@ int main(int argc, char **argv) {
     private_spawn_cache(f);
   else if (strcmp(argv[1], "spawn_bursts") == 0)
     spawn_bursts(f);
+  else if (strcmp(argv[1], "spawn_backing_budget") == 0)
+    spawn_backing_budget(f);
   else if (strcmp(argv[1], "spawn_idle_reclaim") == 0)
     spawn_idle_reclaim(f, 1);
   else if (strcmp(argv[1], "spawn_parallel_idle_reclaim") == 0)

@@ -83,14 +83,17 @@ zero to 64 MiB, with a default of 64 MiB. The scheduler divides the budget
 among slot-local records, shared records, idle stacks and unissued
 mappings. Each record is budgeted for a guarded native stack and the
 maximum reusable coroutine storage. Zero disables all of these reserves.
+The coroutine charge includes the original embedded value stack, any
+replacement value stack, retained call frames and the stack's string cache.
 An idle carrier releases the spare mappings and scheduler records after
 15 minutes of scheduler inactivity. It also drops the roots of
 reusable coroutine stacks so the collector can reclaim them.
 
 `LUA_REGISTRY_FIELDS` sets the number of named binding hints on ordinary
 stacks. It accepts 0, 1, 2 and 4 and defaults to 4.
-`LUA_HOST_REGISTRY_FIELDS` sets the capacity for host and registered
-callback stacks and accepts 0, 1, 2, 4, 8 and 16, defaulting to 16. Each
+`LUA_HOST_REGISTRY_FIELDS` sets the capacity for host-entry and registered
+callback stacks and accepts 0, 1, 2, 4, 8 and 16, defaulting to 16. Host-entry
+stacks use this capacity whether or not they hold the VM cache loan. Each
 entry stores validated lookup metadata. A zero capacity goes straight to
 the registry. `LUA_RECURSIVE_FIELD_HINTS` controls one packed word of
 field positions per eligible compiled prototype. `LUA_CALLBACK_SLOT_HINT`
@@ -102,6 +105,21 @@ participating stack and one free-list position per reference directory.
 `LUA_PACKAGE_BINDING_HINTS` controls two weak binding snapshots per VM
 for `_LOADED` and `_PRELOAD`. Both accept 0 or 1 and default to 1.
 Zero resolves the current table or reference without keeping the hint.
+
+`LUA_HOST_STRING_CACHE` controls retention of one weak API string cache
+between host borrowers in each VM. At most one idle cache is retained, with
+`STRCACHE_N` rows of `STRCACHE_M` entries and up to
+`LUA_HOST_REGISTRY_FIELDS` binding hints. At zero the backing is freed when
+the borrower returns it. The allocation-page loan has its own bounds.
+`LUA_RECENT_STRING_HINT` controls one weak short-string pointer per API
+string cache. A hit checks the current input bytes and collection epoch.
+Both accept 0 or 1 and default to 1.
+
+`LUA_PATTERN_PLAN_CACHE` sets the number of parsed pattern plans held per
+OS thread. It accepts 0 through 8 and defaults to 8. Each entry holds up
+to 64 input bytes, 16 three-byte steps and three counters, for at most
+920 bytes of TLS. Zero compiles directly into the current call's plan.
+Every call runs the matcher against its current subject.
 
 `LUA_CALLBACK_STACK_SPARES` sets how many idle execution stacks each
 registration may retain. It accepts 0 through 32 and defaults to 8.
