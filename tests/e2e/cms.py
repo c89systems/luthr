@@ -70,7 +70,7 @@ def main():
     capacity = json.loads(subprocess.check_output([binaries["control"], "--capacity"]))
     available = min(capacity["affinity_count"],
                     max(1, (capacity["effective_cpu_milli"] + 999) // 1000))
-    slots = args.slots or sorted({1, min(3, available)})
+    slots = args.slots or sorted({1, min(3, available, args.tasks)})
     if not (1 <= args.samples <= 100 and 1 <= args.tasks <= 64
             and 1024 <= args.iterations <= 1000000
             and all(1 <= width <= min(available, args.tasks) for width in slots)):

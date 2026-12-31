@@ -323,6 +323,17 @@ set(scheduled_arguments
 # measurement overhead without changing collector algorithms or public APIs.
 if(NOT APPLE)
 include("${PROJECT_SOURCE_DIR}/cmake/BenchmarkCms.cmake")
+if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CROSSCOMPILING_EMULATOR)
+  foreach(tasks IN ITEMS 1 2)
+    add_test(NAME cms_automatic_slots_${tasks}
+      COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/cms.py"
+        --control "$<TARGET_FILE:scheduled_gc_control>"
+        --profile "$<TARGET_FILE:scheduled_gc_profile>"
+        --tasks ${tasks} --workload churn --collector incremental --samples 1 --iterations 1024
+        --output "${CMAKE_CURRENT_BINARY_DIR}/cms-slots-${tasks}")
+    set_tests_properties(cms_automatic_slots_${tasks} PROPERTIES LABELS "runtime;smoke" TIMEOUT 20)
+  endforeach()
+endif()
 luthr_test_program(gc_handoff_probe_test gc_handoff_probe.c)
 target_sources(gc_handoff_probe_test PRIVATE gc_probe.c)
 set_target_properties(gc_handoff_probe_test PROPERTIES C_STANDARD 99)
