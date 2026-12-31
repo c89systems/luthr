@@ -32,7 +32,7 @@ typedef struct LuaFiberStack {
 typedef struct LuaStackReserve {
   char *next;
   size_t stride;
-  unsigned remaining;
+  unsigned remaining;  /* mapping owner writes, idle reclaimer samples */
   int unavailable;
 } LuaStackReserve;
 

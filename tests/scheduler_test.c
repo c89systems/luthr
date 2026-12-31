@@ -186,7 +186,8 @@ int __wrap_pthread_cond_timedwait(pthread_cond_t *cond, pthread_mutex_t *mutex,
                                   const struct timespec *until) {
   if ((observe_recall || simulate_slice) &&
       mutex == &fixture->scheduler.mutex &&
-      cond != &fixture->scheduler.changed) {
+      fixture->scheduler.slot_watcher != NULL &&
+      cond == &fixture->scheduler.slot_watcher->changed) {
     uint64_t deadline = (uint64_t)until->tv_sec * 1000000000 + until->tv_nsec;
     uint64_t interval = deadline - last_clock_ns;
     if (simulate_slice) {
@@ -4372,6 +4373,8 @@ static void spawn_bursts(struct fixture *f) {
   require(collect(f, 0) == 42);
   require(luaSC_submitted(&f->scheduler) == 1537);
   await_spawn_retirement(f);
+  require(pthread_mutex_lock(&f->scheduler.mutex) == 0);
+  require(pthread_mutex_lock(&f->scheduler.stack_mutex) == 0);
   require(f->scheduler.spare_count <= f->scheduler.shared_spawn_limit);
   require(f->scheduler.slots[0].idle_spawn_count <= f->scheduler.local_spawn_limit);
   require(f->scheduler.idle_stack_count <= f->scheduler.idle_stack_limit);
@@ -4392,10 +4395,74 @@ static void spawn_bursts(struct fixture *f) {
             f->scheduler.shared_spawn_limit == 0 &&
             f->scheduler.idle_stack_limit == 0 &&
             f->scheduler.stack_reserve.remaining == 0);
+  require(pthread_mutex_unlock(&f->scheduler.stack_mutex) == 0);
+  require(pthread_mutex_unlock(&f->scheduler.mutex) == 0);
   finish(f);
   require(f->scheduler.spare == NULL && f->scheduler.spare_count == 0 &&
           f->scheduler.idle_stack_count == 0 &&
           f->scheduler.stack_reserve.remaining == 0);
+}
+
+static void await_unmapped(void *address) {
+  unsigned char resident;
+  for (int i = 0; mincore(address, 1, &resident) == 0; i++) {
+    require(i < 5000);
+    nanosleep(&(struct timespec){0, 1000000}, NULL);
+  }
+  require(errno == ENOMEM);
+}
+
+static void spawn_idle_reclaim(struct fixture *f, unsigned slots) {
+  const char *burst =
+    "local gate, done = coroutine.channel(), coroutine.channel(769) "
+    "for i=1,769 do coroutine.spawn(function() "
+    "  gate:recv(); done:send(1) end) end "
+    "gate:close() "
+    "local sum = 0 "
+    "for i=1,769 do sum = sum + assert(done:recv()) end "
+    "return sum";
+  LuaScheduler *s = &f->scheduler;
+  void *spare[3] = {0};
+  init(f, slots);
+  submit(f, 0, burst, 0);
+  require(collect(f, 0) == 769);
+  await_spawn_retirement(f);
+  require(pthread_mutex_lock(&s->mutex) == 0);
+  require(pthread_mutex_lock(&s->stack_mutex) == 0);
+  if (s->spare != NULL) spare[0] = s->spare->fiber.stack.mapping;
+  if (s->stack_reserve.remaining != 0) spare[1] = s->stack_reserve.next;
+  for (unsigned i = 0; i < slots; i++) {
+    LuaScheduledTask *local = s->slots[i].idle_spawns;
+    if (local != NULL) spare[2] = local->fiber.stack.mapping;
+  }
+  if (s->batch_stacks)
+    require(spare[0] != NULL && spare[1] != NULL && spare[2] != NULL);
+  require(pthread_mutex_unlock(&s->stack_mutex) == 0);
+  require(pthread_mutex_unlock(&s->mutex) == 0);
+  for (unsigned i = 0; i < sizeof(spare) / sizeof(*spare); i++)
+    if (spare[i] != NULL) await_unmapped(spare[i]);
+
+  /* Submit again after expiry. Its host-owned stack enters the reserve
+   * only after every carrier has gone back to sleep. */
+  submit(f, 1, "return 42", 0);
+  luaSC_wait(&f->tasks[1]);
+  void *mapping = f->tasks[1].fiber.stack.mapping;
+  for (int i = 0;; i++) {
+    unsigned asleep = 0;
+    require(pthread_mutex_lock(&s->mutex) == 0);
+    for (LuaCarrier *carrier = s->idle; carrier != NULL; carrier = carrier->idle_next)
+      asleep++;
+    require(pthread_mutex_unlock(&s->mutex) == 0);
+    if (asleep == luaSC_workercount(s)) break;
+    require(i < 5000);
+    nanosleep(&(struct timespec){0, 1000000}, NULL);
+  }
+  require(collect(f, 1) == 42);
+  await_unmapped(mapping);
+  submit(f, 2, burst, 0);
+  require(collect(f, 2) == 769);
+  await_spawn_retirement(f);
+  finish(f);
 }
 
 static void local_spawn_cache(struct fixture *f) {
@@ -4423,7 +4490,8 @@ static void local_spawn_cache(struct fixture *f) {
   require(records > 0 && records <= 64);
   if (f->scheduler.local_spawn_limit) {
     require(records < 64);
-    require(f->scheduler.slots[0].idle_spawn_count > 0);
+    require(__atomic_load_n(&f->scheduler.slots[0].idle_spawn_count,
+                            __ATOMIC_RELAXED) > 0);
   }
   require(luaSC_spawns(&f->scheduler) == 0);
   require(luaSC_submitted(&f->scheduler) == 65);
@@ -6276,6 +6344,10 @@ int main(int argc, char **argv) {
     private_spawn_cache(f);
   else if (strcmp(argv[1], "spawn_bursts") == 0)
     spawn_bursts(f);
+  else if (strcmp(argv[1], "spawn_idle_reclaim") == 0)
+    spawn_idle_reclaim(f, 1);
+  else if (strcmp(argv[1], "spawn_parallel_idle_reclaim") == 0)
+    spawn_idle_reclaim(f, 2);
   else if (strcmp(argv[1], "spawn_handoff") == 0)
     spawn_handoff(f);
   else if (strcmp(argv[1], "local_spawn_cache") == 0)

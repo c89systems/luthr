@@ -69,7 +69,7 @@ static int mapstacks(LuaStackReserve *reserve, unsigned count) {
   }
   reserve->next = mapping;
   reserve->stride = stride;
-  reserve->remaining = count;
+  __atomic_store_n(&reserve->remaining, count, __ATOMIC_RELAXED);
   return 0;
 }
 
@@ -80,7 +80,8 @@ static LuaFiberStack takestack(LuaStackReserve *reserve) {
   stack.base = reserve->next + (reserve->stride - STACK_BYTES) / 2;
   stack.size = STACK_BYTES;
   reserve->next += reserve->stride;
-  reserve->remaining--;
+  __atomic_store_n(&reserve->remaining, reserve->remaining - 1,
+                   __ATOMIC_RELAXED);
   return stack;
 }
 

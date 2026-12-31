@@ -36,7 +36,7 @@ struct LuaExecutionSlot {
   unsigned recent_turns;  /* local dispatches bypassing the oldest peer */
   unsigned local_dispatches, steal_cursor;  /* slot owner only */
   LuaScheduledTask *idle_spawns;  /* guarded stack and record, slot owner only */
-  unsigned idle_spawn_count;
+  unsigned idle_spawn_count;  /* slot writes, idle reclaimer samples */
   LuaAllocationCache allocation;
   LuaSlotAllocPages stack_pages;
   lua_State *collector;  /* pinned until carriers have joined */
@@ -178,6 +178,7 @@ struct LuaScheduler {
   unsigned callbacks_peak;
   unsigned local_spawn_limit, shared_spawn_limit, idle_stack_limit;
   int batch_stacks;
+  LuaCarrier *spawn_watcher;  /* scheduler mutex; one idle reserve timer */
 };
 
 l_sinline unsigned luaSC_callbacks (const LuaScheduler *s) {

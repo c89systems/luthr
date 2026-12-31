@@ -83,6 +83,9 @@ zero to 64 MiB, with a default of 64 MiB. The scheduler divides the budget
 among slot-local records, shared records, idle stacks and unissued
 mappings. Each record is budgeted for a guarded native stack and the
 maximum reusable coroutine storage. Zero disables all of these reserves.
+An idle carrier releases the spare mappings and scheduler records after
+about one second of scheduler inactivity. It also drops the roots of
+reusable coroutine stacks so the collector can reclaim them.
 
 `LUA_REGISTRY_FIELDS` sets the number of named binding hints on ordinary
 stacks. It accepts 0, 1, 2 and 4 and defaults to 4.

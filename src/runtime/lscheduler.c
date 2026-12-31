@@ -35,6 +35,7 @@ enum {
   LOCAL_SPAWNS = 64,
   SPAWN_BATCH = 32,
   SPAWN_REFILL = 4,
+  SPAWN_IDLE_NS = 1000 * 1000 * 1000,
   RETAINED_QUEUE_LOOKAHEAD = 16,
   NATIVE_SLOT_CHECK_NS = 100 * 1000
 };
@@ -50,6 +51,7 @@ static int transfer (LuaScheduledTask *task, LuaCarrier *carrier);
 static void publishpark (LuaScheduler *s, LuaScheduledTask *task, int observed);
 static int collecttask (lua_State *L, LuaScheduledTask *task,
                         int *status, int *results, LuaExecutionSlot *local);
+static void reapspawnreserves (LuaCarrier *carrier);
 
 /* Reservations cover initialization, startup, and join. A provider's own
 ** threads are outside this budget. Only worker lifecycle operations touch it. */
@@ -2279,6 +2281,48 @@ static void pollcapacity (LuaScheduler *s) {
   if (available || released != 0) wakework(s, released > 1);
 }
 
+/* Wake a sleeper to arm the timer without taking it off the idle list. */
+static void watchspawnreserves (LuaScheduler *s) {
+  LuaCarrier *carrier = s->idle != NULL ? s->idle : s->standby;
+  if (s->spawn_watcher == NULL && carrier != NULL)
+    luaX_checksync(pthread_cond_signal(&carrier->changed));
+}
+
+static int hasspawnreserves (LuaScheduler *s) {
+  if (LUA_SPAWN_SPARE_LIMIT == 0) return 0;
+  if (s->idle_stack_count != 0 ||
+      __atomic_load_n(&s->spare_count, __ATOMIC_RELAXED) != 0) return 1;
+  for (unsigned i = 0; i < s->config.slots; i++)
+    if (__atomic_load_n(&s->slots[i].idle_spawn_count, __ATOMIC_RELAXED) != 0)
+      return 1;
+  return s->batch_stacks &&
+    __atomic_load_n(&s->stack_reserve.remaining, __ATOMIC_RELAXED) != 0;
+}
+
+/* One sleeper watches a quiet interval. Compare submissions at its ends so
+** spawning and retirement need no timestamp or shared timer update. */
+static int waitspawnreserves (LuaCarrier *carrier) {
+  LuaScheduler *s = carrier->scheduler;
+  if (s->spawn_watcher != NULL || !hasspawnreserves(s)) return 0;
+  struct timespec until = deadlineafter(SPAWN_IDLE_NS);
+  uint64_t submitted = luaSC_submitted(s);
+  int status;
+  s->spawn_watcher = carrier;
+  do {
+    status = luaQ_timedwait(&carrier->changed, &s->mutex, &until);
+    if (status != ETIMEDOUT) luaX_checksync(status);
+  } while (status != ETIMEDOUT && carrier->idle_link != NULL && !needslots(s));
+  if (status == ETIMEDOUT && carrier->idle_link != NULL &&
+      __atomic_load_n(&s->ready_slots, __ATOMIC_SEQ_CST) == 0 &&
+      __atomic_load_n(&s->reentry_waiting, __ATOMIC_SEQ_CST) == 0 &&
+      submitted == luaSC_submitted(s))
+    reapspawnreserves(carrier);
+  s->spawn_watcher = NULL;
+  if (carrier->idle_link == NULL && !s->stopping && hasspawnreserves(s))
+    watchspawnreserves(s);
+  return 1;
+}
+
 /* One idle carrier checks recallable reservations while there is work
 ** to dispatch. Cached native permits keep their grace period, while a
 ** single-slot run without native permits can wait for a notification.
@@ -2328,7 +2372,8 @@ static __attribute__((noinline)) void waitforwork (LuaCarrier *carrier) {
     else {
       if (s->slot_watcher == carrier) s->slot_watcher = NULL;
       burst = 0;
-      luaX_checksync(pthread_cond_wait(&carrier->changed, &s->mutex));
+      if (!waitspawnreserves(carrier))
+        luaX_checksync(pthread_cond_wait(&carrier->changed, &s->mutex));
     }
   } while (carrier->idle_link != NULL);
   if (s->slot_watcher == carrier) {
@@ -2424,7 +2469,8 @@ static LuaScheduledTask *trimspawns (LuaExecutionSlot *slot) {
   for (unsigned i = 1; i < count; i++) last = last->next;
   slot->idle_spawns = last->next;
   last->next = NULL;
-  slot->idle_spawn_count -= count;
+  __atomic_store_n(&slot->idle_spawn_count, slot->idle_spawn_count - count,
+                   __ATOMIC_RELAXED);
   return batch;
 }
 
@@ -2471,6 +2517,65 @@ static void releasespawns (LuaScheduledTask *batch) {
   luaCT_unmap(run);
 }
 
+static void freespawnrecords (lua_State *L, LuaScheduledTask *batch) {
+  while (batch != NULL) {
+    LuaScheduledTask *next = batch->next;
+    luaM_freescheduler(L, batch, sizeof(*batch));
+    batch = next;
+  }
+}
+
+/* Detach from each owner before releasing backing. A slot in use keeps
+** its records for the next idle check. Never acquire a Lua stack gate
+** or enter the host allocator while holding a scheduler lock. */
+static void reapspawnreserves (LuaCarrier *carrier) {
+  LuaScheduler *s = carrier->scheduler;
+  LuaScheduledTask *batch = NULL, **tail = &batch;
+  LuaFiberStack idle[LUA_SCHEDULER_IDLE_STACKS];
+  unsigned count = s->idle_stack_count;
+  LuaStackReserve reserve;
+  int released = 0;
+  memcpy(idle, s->idle_stacks, count * sizeof(*idle));
+  s->idle_stack_count = 0;
+  for (unsigned i = 0; i < s->config.slots; i++) {
+    LuaExecutionSlot *slot = &s->slots[i];
+    if (__atomic_load_n(&slot->idle_spawn_count, __ATOMIC_RELAXED) != 0 &&
+        changeslot(slot, NULL, carrier)) {
+      *tail = slot->idle_spawns;
+      slot->idle_spawns = NULL;
+      __atomic_store_n(&slot->idle_spawn_count, 0, __ATOMIC_RELAXED);
+      __atomic_store_n(&slot->owner, NULL, __ATOMIC_SEQ_CST);
+      released = 1;
+      while (*tail != NULL) tail = &(*tail)->next;
+    }
+  }
+  luaX_checksync(pthread_mutex_lock(&s->stack_mutex));
+  *tail = s->spare;
+  s->spare = NULL;
+  __atomic_store_n(&s->spare_count, 0, __ATOMIC_RELAXED);
+  reserve = s->stack_reserve;
+  s->stack_reserve.next = NULL;
+  __atomic_store_n(&s->stack_reserve.remaining, 0, __ATOMIC_RELAXED);
+  luaX_checksync(pthread_mutex_unlock(&s->stack_mutex));
+  if (count == 0 && batch == NULL && reserve.remaining == 0) {
+    if (released) wakecapacity(s);
+    return;
+  }
+  wakecarrier(carrier->idle_link);
+  if (released) wakecapacity(s);
+  unlock(s);
+  luaCT_freereserve(&reserve);
+  while (count != 0) luaCT_unmap(idle[--count]);
+  if (batch != NULL) {
+    lua_State *L = mainthread(s->global);
+    releasespawns(batch);
+    lua_lock(L);
+    freespawnrecords(L, batch);
+    lua_unlock(L);
+  }
+  lock(s);
+}
+
 static void retirespawned (LuaScheduler *s, LuaScheduledTask *task,
                            LuaExecutionSlot *local, LuaScheduledTask *batch) {
   unsigned shard = task->root.shard;
@@ -2489,11 +2594,7 @@ static void retirespawned (LuaScheduler *s, LuaScheduledTask *task,
   if (batch != NULL) batch = poolspawns(s, batch);
   releasespawns(batch);
   lua_lock(thread);
-  while (batch != NULL) {
-    LuaScheduledTask *next = batch->next;
-    luaM_freescheduler(thread, batch, sizeof(*batch));
-    batch = next;
-  }
+  freespawnrecords(thread, batch);
   luaCP_release(thread, task->policy);
   luaM_freescheduler(thread, task, sizeof(*task));
   lua_unlock(thread);
@@ -3102,6 +3203,11 @@ int luaSC_submit (LuaScheduler *s, LuaScheduledTask *task, lua_State *L,
   status = luaTK_admit(L, nargs, &task->root, execution);
   if (status != LUA_OK) {
     luaCT_unmap(luaCT_release(&task->fiber));
+    if (task->root.detached && s->batch_stacks) {
+      lock(s);
+      watchspawnreserves(s);
+      unlock(s);
+    }
     return status;
   }
   /* Work created on a processor starts there. External submissions have
@@ -3176,7 +3282,8 @@ static void refillspawns (LuaScheduler *s, LuaExecutionSlot *slot) {
     LuaScheduledTask *task = takespare(s);
     task->next = slot->idle_spawns;
     slot->idle_spawns = task;
-    slot->idle_spawn_count++;
+    __atomic_store_n(&slot->idle_spawn_count, slot->idle_spawn_count + 1,
+                     __ATOMIC_RELAXED);
   }
   luaX_checksync(pthread_mutex_unlock(&s->stack_mutex));
 }
@@ -3216,7 +3323,8 @@ int luaSC_tryspawn (lua_State *L, int entries, int linger) {
              child->stack_last.p - child->top.p >= entries);
   luaE_resetspawn(L, child, entries);
   slot->idle_spawns = task->next;
-  slot->idle_spawn_count--;
+  __atomic_store_n(&slot->idle_spawn_count, slot->idle_spawn_count - 1,
+                   __ATOMIC_RELAXED);
   stack = task->fiber.stack;
   resetspawn(task, stack, linger);
   /* The record already owns a guarded stack. Readmission runs under
@@ -3238,7 +3346,8 @@ int luaSC_tryspawn (lua_State *L, int entries, int linger) {
   task->root.thread = child;
   task->next = slot->idle_spawns;
   slot->idle_spawns = task;
-  slot->idle_spawn_count++;
+  __atomic_store_n(&slot->idle_spawn_count, slot->idle_spawn_count + 1,
+                   __ATOMIC_RELAXED);
   luaX_endreserve(child, 1);
   return 0;
 }
@@ -3259,7 +3368,8 @@ int luaSC_spawn (lua_State *L, LuaScheduler *s, lua_State *child, int nargs,
     task = slot->idle_spawns;
     if (task != NULL) {
       slot->idle_spawns = task->next;
-      slot->idle_spawn_count--;
+      __atomic_store_n(&slot->idle_spawn_count, slot->idle_spawn_count - 1,
+                       __ATOMIC_RELAXED);
       stack = task->fiber.stack;
       unpinspawn(task);
     }
@@ -3365,7 +3475,8 @@ static int collecttask (lua_State *L, LuaScheduledTask *task,
       task->fiber.stack = stack;
       task->next = local->idle_spawns;
       local->idle_spawns = task;
-      local->idle_spawn_count++;
+      __atomic_store_n(&local->idle_spawn_count, local->idle_spawn_count + 1,
+                       __ATOMIC_RELAXED);
       endspawn(s, task->root.shard, SPAWN_FINISHED + 1);
       return result;
     }
@@ -3381,6 +3492,7 @@ static int collecttask (lua_State *L, LuaScheduledTask *task,
     if (!s->closed && s->idle_stack_count < s->idle_stack_limit) {
       s->idle_stacks[s->idle_stack_count++] = stack;
       stack.mapping = NULL;
+      if (s->idle_stack_count == 1) watchspawnreserves(s);
     }
     unlock(s);
     if (stack.mapping != NULL) luaCT_unmap(stack);

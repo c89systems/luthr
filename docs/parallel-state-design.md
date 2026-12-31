@@ -372,11 +372,16 @@ stack mappings against `LUA_SPAWN_SPARE_LIMIT` at initialization.
 
 When a detached task needs a new native stack and the reserve is large
 enough, the scheduler maps up to 16 stacks together. Each stack has its
-own guard page at each end and can
-be released independently. When trimming the cache or shutting down, the
+own guard page at each end and can be released independently.
+One idle carrier checks the reserve after a one-second quiet interval.
+New submissions defer reclamation. The carrier detaches idle records and
+mappings under their existing ownership rules, then releases the backing
+outside the scheduler locks. A slot in use keeps its reserve until a
+later check. When trimming the cache or shutting down, the
 scheduler combines consecutive retired stacks that touch in virtual memory
 into one unmap operation. A live stack or an unused part of the reservation
-ends the range. Shutdown also releases the unused part of the reservation.
+ends the range. Idle reclamation and shutdown also release the unused
+part of the reservation.
 If a batch cannot be mapped or protected, the scheduler
 discards it and switches to individual mappings. Allocation can still fail
 synchronously before admission.
