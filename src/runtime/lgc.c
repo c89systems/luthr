@@ -1349,7 +1349,9 @@ static void starttrace (lua_State *L, unsigned finish, int user_incremental) {
   g->trace_plan.again = g->trace_plan.next = NULL;
   g->trace_plan.deferred = g->trace_plan.tail = NULL;
   beginpendingfinalizers(g);
+  if (finish != TRACE_YOUNG) g->finobjold1 = NULL;
   g->trace_plan.finalizers = g->finobj != g->finobjold1 ? &g->finobj : NULL;
+  g->trace_plan.finalizer_old = NULL;
   g->trace_plan.finalizer_gray = NULL;
   g->trace_plan.finalizer_tail = NULL;
   g->trace_plan.finalizer_new = NULL;
@@ -2011,6 +2013,17 @@ static GCObject *takeweak (GCObject **head, GCObject **tail) {
 
 
 
+/* Only an object's actual age can place it in the skipped suffix. Slots
+** published near a sweep boundary can age later than their neighbours. */
+l_sinline void keepfinalizer (global_State *g, GCObject *object) {
+  LuaTracePlan *plan = &g->trace_plan;
+  if (plan->finish == TRACE_YOUNG) {
+    if (!isold(object)) plan->finalizer_old = NULL;
+    else if (plan->finalizer_old == NULL) plan->finalizer_old = object;
+  }
+  plan->finalizers = object->next != g->finobjold1 ? &object->next : NULL;
+}
+
 /* Claims/publication serialize list ownership, never payload scanning. A batch
 ** stays participating until its discoveries are published; stopping the world
 ** therefore also joins all scanners before a phase can change. */
@@ -2022,7 +2035,7 @@ unsigned luaC_skiplivefinalizers (global_State *g, unsigned limit) {
   while (plan->finalizers != NULL && count < limit &&
          !iswhite(g, *plan->finalizers)) {
     GCObject *object = *plan->finalizers;
-    plan->finalizers = object->next != g->finobjold1 ? &object->next : NULL;
+    keepfinalizer(g, object);
     count++;
   }
   return count;
@@ -2261,9 +2274,8 @@ static unsigned discoverfinalizers (global_State *g, unsigned limit) {
     lua_assert(tofinalize(object));
     /* A weak reader may promote the object concurrently. The colour claim
     ** decides whether discovery or promotion wins, without a racy test/set. */
-    if (!claimmark(g, object)) plan->finalizers = &object->next;
+    if (!claimmark(g, object)) keepfinalizer(g, object);
     else {
-      if (object == g->finobjsur) g->finobjsur = object->next;
       *plan->finalizers = object->next;
       selectfinalizer(plan, object);
       if (markfinalizerleaf(g, object)) continue;
@@ -2815,8 +2827,10 @@ static void resetfinalizercursor (lua_State *L) {
   if (luaC_tracing(L) &&
       (plan->phase <= TRACE_MARK || plan->phase == TRACE_VALUES ||
        (plan->phase == TRACE_EPHEMERONS &&
-        (plan->after == TRACE_VALUES || plan->after == TRACE_FINALIZERS))))
+        (plan->after == TRACE_VALUES || plan->after == TRACE_FINALIZERS)))) {
     plan->finalizers = &g->finobj;
+    plan->finalizer_old = NULL;
+  }
 }
 
 /* Finalization is an independent index. Registration never searches or
@@ -2966,7 +2980,7 @@ static void minor2inc (global_State *g) {
   g->GCmajorminor = g->GCmarked;  /* number of live bytes */
   luaC_setkind(g, KGC_INC);
   g->old1 = g->survival = NULL;
-  g->finobjold1 = g->finobjsur = NULL;
+  g->finobjold1 = NULL;
   luaC_setstate(g, GCSpause);  /* the next major rotates its stamp in constant time */
   /* set a debt equal to the step size */
   luaE_setdebt(g, applygcparam(g, STEPSIZE, 100));
@@ -3622,8 +3636,6 @@ void luaC_endsweep (lua_State *L) {
   /* Joining the lists also fills empty band heads with the following band. */
   g->survival = plan->live[0];
   g->old1 = plan->kind == SWEEP_YOUNG ? plan->live[1] : plan->live[0];
-  g->finobjsur = plan->finhead;
-  g->finobjold1 = plan->kind == SWEEP_YOUNG ? plan->finsurvival : plan->finhead;
   if (plan->kind == SWEEP_YOUNG) {
     g->GCmarked = plan->base_marked + plan->addedold;
     if (checkminormajor(g)) {
@@ -3891,6 +3903,8 @@ void luaC_finishtrace (lua_State *L) {
   g->trace_plan.finish = 0;
   lua_assert(g->gray == NULL && !luaC_pagetracepending(g));
   if (finish == TRACE_YOUNG) {
+    if (g->trace_plan.finalizer_old != NULL)
+      g->finobjold1 = g->trace_plan.finalizer_old;
     finishyoung(L, g, marked);
   }
   else if (finish == TRACE_GENERATIONAL) {

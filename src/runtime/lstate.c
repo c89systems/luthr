@@ -1139,7 +1139,7 @@ lua_State *luaE_newstate (lua_Alloc f, void *ud, unsigned seed, size_t budget) {
   g->tobefnz_tail = NULL;
   g->finalizer_drains = 0;
   g->survival = g->old1 = NULL;
-  g->finobjsur = g->finobjold1 = NULL;
+  g->finobjold1 = NULL;
   memset(&g->sweep_plan, 0, sizeof(g->sweep_plan));
   g->gray = g->grayagain = NULL;
   g->weak = g->ephemeron = g->allweak = NULL;

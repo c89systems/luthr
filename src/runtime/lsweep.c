@@ -121,8 +121,6 @@ void luaC_beginsweep (lua_State *L, unsigned kind, l_mem marked) {
   plan->next = g->allgc;
   plan->middle = kind == SWEEP_YOUNG ? g->survival : NULL;
   plan->limit = kind == SWEEP_YOUNG ? g->old1 : main;
-  plan->finhead = g->finobj;
-  plan->finsurvival = g->finobjsur;
   plan->tail[0] = &plan->live[0];
   plan->tail[1] = &plan->live[1];
   g->allgc = plan->limit;

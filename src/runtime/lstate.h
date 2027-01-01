@@ -53,9 +53,7 @@ typedef struct CallInfo CallInfo;
 ** 'survival' -> 'old1': objects that survived one collection;
 ** 'old1' -> NULL: objects old enough to skip in a young sweep.
 **
-** 'finobj' -> 'finobjsur': new objects marked for finalization;
-** 'finobjsur' -> 'finobjold1': objects that survived one collection;
-** 'finobjold1' -> NULL: old objects, skipped by minor discovery.
+** 'finobjold1' -> NULL: the suffix already verified old by minor discovery.
 **
 ** Registration can put older objects at the head of the finalizer index.
 ** Allocation membership remains stable. Newly promoted objects and older
@@ -643,6 +641,7 @@ typedef struct LuaTracePlan {
   GCObject *tail;
   GCObject *pending;
   GCObject **finalizers;
+  GCObject *finalizer_old;  /* first retained old object since the last young one */
   GCObject *finalizer_gray;
   GCObject **finalizer_tail;
   GCObject *finalizer_new;
@@ -682,7 +681,6 @@ typedef struct LuaSweepPlan {
     GCObject *gray[4];  /* populated only after every thread batch returns */
   } pending;
   LuaTraceList watch;  /* remembered work for the next trace */
-  GCObject *finhead, *finsurvival;
   GCObject **append;
   l_mem addedold, base_marked;
   lu_mem scanned;  /* bytes covered by sweep batches in this epoch */
@@ -827,8 +825,7 @@ typedef struct global_State {
   /* fields for generational collector */
   GCObject *survival;  /* start of objects that survived one GC cycle */
   GCObject *old1;  /* start of the old allocation band */
-  GCObject *finobjsur;  /* list of survival objects with finalizers */
-  GCObject *finobjold1;  /* list of old1 objects with finalizers */
+  GCObject *finobjold1;  /* start of the verified old finalizer suffix */
   lua_CFunction panic;  /* atomic handler for unprotected errors */
   TString *memerrmsg;  /* message for memory-allocation errors */
   TString *errerrmsg;  /* no string lookup on an exhausted native stack */

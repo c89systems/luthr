@@ -158,7 +158,8 @@ foreach(case IN ITEMS fairness parallel retained_fairness no_requests early_incr
     native_loop_unary_without_slot native_loop_rebind
     native_loop_result_without_slot native_loop_result_gc native_loop_result_counted native_sequence_without_slot
     parked cancel_parked idle_notifications local_spawn_cache private_spawn_cache
-    spawn_bursts spawn_backing_budget spawn_idle_reclaim spawn_parallel_idle_reclaim spawn_handoff local_children
+    spawn_bursts spawn_recursive_generational spawn_backing_budget spawn_idle_reclaim
+    spawn_parallel_idle_reclaim spawn_handoff local_children
     detached_early_wake detached_saved_wake native_recall_after_idle timed_native_recall
     native_recall_late_peer parallel_native_recall_late_peer standby_carriers
     worker_creation_failure worker_block_failure worker_creation_shutdown idle_affinity destroy_while_reaping metadata_progress

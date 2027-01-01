@@ -4681,6 +4681,31 @@ static void local_spawn_cache(struct fixture *f) {
   finish(f);
 }
 
+static void spawn_recursive_generational(struct fixture *f) {
+  init(f, 3);
+  lua_gc(f->main, LUA_GCGEN);
+  submit(f, 0,
+         "local spawn, channel = coroutine.spawn, coroutine.channel "
+         "local function branch(parent, first, size) "
+         "  if size == 1 then parent:send(first); return end "
+         "  local replies, sum, step = channel(), 0, size//10 "
+         "  for i=0,9 do spawn(branch, replies, first+i*step, step) end "
+         "  for i=1,10 do sum=sum+replies:recv() end "
+         "  parent:send(sum) "
+         "end "
+         "for i=1,3 do "
+         "  local replies = channel() "
+         "  spawn(branch, replies, 0, 10000) "
+         "  assert(replies:recv() == 49995000) "
+         "end "
+         "return 42", 0);
+  require(collect(f, 0) == 42);
+  await_spawn_retirement(f);
+  require(luaSC_submitted(&f->scheduler) == 1 + 3 * 11111);
+  lua_gc(f->main, LUA_GCCOLLECT);
+  finish(f);
+}
+
 static void native_recall_after_idle(struct fixture *f, int timed) {
   unsigned idle_entries;
   observe_idle = 1;
@@ -6538,6 +6563,8 @@ int main(int argc, char **argv) {
     private_spawn_cache(f);
   else if (strcmp(argv[1], "spawn_bursts") == 0)
     spawn_bursts(f);
+  else if (strcmp(argv[1], "spawn_recursive_generational") == 0)
+    spawn_recursive_generational(f);
   else if (strcmp(argv[1], "spawn_backing_budget") == 0)
     spawn_backing_budget(f);
   else if (strcmp(argv[1], "spawn_idle_reclaim") == 0)
