@@ -146,6 +146,12 @@ portable or VM path for the affected prototype. Zero reserves no mapping and
 always uses those paths. The Apple Silicon diagnostic compares generated
 and portable execution and exercises exhaustion and reclamation.
 
+`LUA_ARMHF_JIT_BYTES` bounds the allocator backing for generated ARMhf
+machine code per VM, from zero to 2 MiB, with a default of 2 MiB. It uses
+the same reservation, prototype ownership and reclamation as the Linux
+JIT on AArch64 and x86-64. Zero and exhausted reservations leave eligible
+sites on the portable or VM path.
+
 `LUA_LOOP_BINDING_HINTS` controls one method and one capture binding
 snapshot per guarded native loop. The two snapshots and their slot indices
 use 136 bytes on 64-bit targets. Each validates the live table, collector

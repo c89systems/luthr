@@ -91,6 +91,13 @@ enum { LUA_CALL_NATIVE_STORAGE = 8 };  /* carrier holds the compiled entry */
 #else
 #define LUA_ARM_JIT 0
 #endif
+#if defined(__arm__) && defined(__linux__)
+#ifndef LUA_ARMHF_JIT_BYTES
+#define LUA_ARMHF_JIT_BYTES (2 * 1024 * 1024)
+#endif
+_Static_assert(LUA_ARMHF_JIT_BYTES >= 0 && LUA_ARMHF_JIT_BYTES <= 2 * 1024 * 1024,
+               "ARMhf JIT byte limit must be between 0 and 2 MiB");
+#endif
 #if LUA_PORTABLE_INTEGER_LOOPS && !LUA_AARCH64_NATIVE_LOOPS && !defined(HARDSTACKTESTS)
 #define LUA_PORTABLE_NATIVE_LOOPS 1
 #else

@@ -397,6 +397,11 @@ int main(int argc, char **argv) {
   int timed = argc == 2 && !strcmp(argv[1], "--measure");
   int denied = argc == 2 && !strcmp(argv[1], "--deny");
 #if defined(__linux__)
+  int disabled = 0;
+#if defined(__arm__)
+  disabled = LUA_ARMHF_JIT_BYTES == 0;
+#endif
+  denied |= disabled;
   deny = denied;
 #else
   require(!denied);
@@ -410,7 +415,7 @@ int main(int argc, char **argv) {
   LuaLoopSite *site;
   lua_State *L = warmup(&site);
 #if defined(__linux__)
-  require(attempts == 1);
+  require(attempts == !disabled);
 #endif
   if (denied) {
     require(site->entry == (uintptr_t)luaJ_readloop && !site->allocation);

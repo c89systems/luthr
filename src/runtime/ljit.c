@@ -33,7 +33,11 @@ enum {
   JIT_MIN_WORDS = 3,
   JIT_HOT = 64,
   JIT_MAX_PARENTS = 8,
+#if defined(__arm__) && defined(__linux__)
+  JIT_CODE_LIMIT = LUA_ARMHF_JIT_BYTES
+#else
   JIT_CODE_LIMIT = 2 * 1024 * 1024
+#endif
 };
 
 
@@ -1056,12 +1060,14 @@ static int reservebytes (global_State *g, size_t bytes) {
 ** within the allocator's payload become executable. */
 static __attribute__((cold)) uintptr_t compile (lua_State *L, const Proto *p,
                                                  LuaLoopSite *site) {
-  long systempage = sysconf(_SC_PAGESIZE);
+  long systempage;
   size_t page, codesize, limit, bytes, estimate = 256;
   unsigned i;
   unsigned char *allocation, *code;
   uintptr_t address;
   int retry;
+  if (JIT_CODE_LIMIT == 0) return LUA_LOOP_UNAVAILABLE;
+  systempage = sysconf(_SC_PAGESIZE);
   if (systempage <= 0 || systempage > JIT_CODE_LIMIT) return LUA_LOOP_UNAVAILABLE;
   page = cast_sizet(systempage);
   if (site->flags == LUA_CALL_RECURSIVE)
