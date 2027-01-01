@@ -68,8 +68,7 @@ def main():
     if args.reference:
         binaries["reference"] = args.reference.resolve()
     capacity = json.loads(subprocess.check_output([binaries["control"], "--capacity"]))
-    available = min(capacity["affinity_count"],
-                    max(1, (capacity["effective_cpu_milli"] + 999) // 1000))
+    available = capacity["scheduler_slots"]
     slots = args.slots or sorted({1, min(3, available, args.tasks)})
     if not (1 <= args.samples <= 100 and 1 <= args.tasks <= 64
             and 1024 <= args.iterations <= 1000000

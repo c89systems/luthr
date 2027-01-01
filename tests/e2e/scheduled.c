@@ -277,6 +277,7 @@ int main(int argc, char **argv) {
   if (argc == 2 && strcmp(argv[1], "--capacity") == 0) {
     print_affinity(&cpus);
     capacity(&cpus);
+    field("scheduler_slots", luthr_capacity_slots(&cpus));
     puts("}");
     return 0;
   }
@@ -559,6 +560,7 @@ int main(int argc, char **argv) {
     field("lua_retained_bytes", retained);
     field("rss_kib", usage.rss);
     field("rss_hwm_kib", usage.hwm);
+    field("virtual_kib", usage.virtual_size);
     field("threads", usage.threads);
     field("parallelism", selected_slots);
     field("carrier_limit", selected_carriers);

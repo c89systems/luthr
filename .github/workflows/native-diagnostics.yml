@@ -104,18 +104,23 @@ jobs:
       - name: Compare Apple Silicon native code and fallback execution
         run: '"$BUILD_DIR/arm_jit_test" --measure'
 
-      - name: Exercise disabled and one-slot executable pools
+      - name: Compare executable pool capacities
         run: |
-          for slots in 0 1; do
+          for slots in 0 1 32; do
             dir="$BUILD_DIR-jit-slots-$slots"
             cmake -S . -B "$dir" -G Ninja -DCMAKE_BUILD_TYPE=Release \
               -DCMAKE_TOOLCHAIN_FILE="$PWD/cmake/toolchains/darwin.cmake" \
               -DCPKT_LIFECYCLE_SCRIPTS_DIR="$LIFECYCLE_SCRIPTS_DIR" \
               -DLUTHR_TARGET=arm64-apple-darwin -DBUILD_TESTING=ON \
               "-DCMAKE_C_FLAGS=-DLUA_DARWIN_JIT_SLOTS=$slots"
-            cmake --build "$dir" --target arm_jit_test --parallel 3
+            cmake --build "$dir" --target arm_jit_test scheduled_luthr --parallel 3
             ctest --test-dir "$dir" -R '^arm_jit$' --output-on-failure --no-tests=error
           done
+          python3 -I -B tests/e2e/jit_capacity.py "$BUILD_DIR/benchmarks/jit-capacity" \
+            "0=$BUILD_DIR-jit-slots-0/tests/e2e/scheduled_luthr" \
+            "1=$BUILD_DIR-jit-slots-1/tests/e2e/scheduled_luthr" \
+            "32=$BUILD_DIR-jit-slots-32/tests/e2e/scheduled_luthr" \
+            "128=$BUILD_DIR/tests/e2e/scheduled_luthr"
 
       - name: Run correctness checks
         run: |
@@ -154,7 +159,7 @@ jobs:
               wait "$benchmark_pid" || profile_failed=1
             done
           done < <(LC_ALL=C awk -F, '
-            NR > 1 && NF == 10 && $10 + 0 >= 1.25 {
+            NR > 1 && NF == 10 && $10 + 0 >= ($1 == "skynet_serial" ? 1.0 : 1.25) {
               wall = $8 < $9 ? $8 : $9
               count = wall > 0 ? int(5e9 / wall * $3) + 1 : 1
               if (count > 4096) count = 4096
@@ -204,6 +209,7 @@ jobs:
             ${{ env.BUILD_DIR }}/performance.xml
             ${{ env.BUILD_DIR }}/benchmarks/performance-basic
             ${{ env.BUILD_DIR }}/benchmarks/performance-gate
+            ${{ env.BUILD_DIR }}/benchmarks/jit-capacity
             ${{ env.BUILD_DIR }}/tests/e2e/official-*/*.log
             ${{ env.BUILD_DIR }}/profiles/*.txt
           if-no-files-found: error
