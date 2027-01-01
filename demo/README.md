@@ -165,9 +165,11 @@ The main view fits all 19 Lua workloads under both collector settings
 beside all 11 concurrency demos. Each Lua row shows the ratio of
 upstream and Luthr medians, with parity in the middle and faster Luthr
 runs extending to the right. On the right, each demo has a shared scale
-for all five language bars. The fastest median wall time fills the track
-and is labeled beside it. Failed series have no bar. The raw recordings
-retain the other measurements.
+for all five language bars. Longer means faster. The fastest median wall
+time fills the track and is labeled beside it. The Go and Rust markers show
+whether Luthr ran faster (↑), slower (↓), or tied (=) on that workload and
+CPU budget. Failed series have no bar. The raw recordings retain the other
+measurements.
 
 - Use **Left** and **Right** to select a recorded CPU budget.
 - Press **Space** to pause or **Q** to quit.
@@ -189,7 +191,7 @@ build/release/luthr animated_demo.lua --replay path/to/recording
 The show defaults to Luthr, Go, Rust, .NET and Python. Set
 `BENCH_RUNTIMES` to select installed runtimes and use the same per-workload
 overrides as `benchmark-suite`. Set `BENCH_SHOW_LUA_DIVISOR` for a shorter
-Lua run where a workload supports reduced work. The view shows the
+Lua run where a workload supports reduced work. The recording includes the
 divisor and each demo's measured inputs. Luthr runs both capture and
 playback on native Linux. When .NET 10 is unavailable and a newer runtime
 is installed, the show defaults to .NET major roll-forward. A
