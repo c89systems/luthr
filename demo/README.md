@@ -165,11 +165,11 @@ The main view fits all 19 Lua workloads under both collector settings
 beside all 11 concurrency demos. Each Lua row shows the ratio of
 upstream and Luthr medians, with parity in the middle and faster Luthr
 runs extending to the right. On the right, each demo has a shared scale
-for all five language bars. Longer means faster. The fastest median wall
-time fills the track and is labeled beside it. The Go and Rust markers show
-whether Luthr ran faster (↑), slower (↓), or tied (=) on that workload and
-CPU budget. Failed series have no bar. The raw recordings retain the other
-measurements.
+for all five language bars. Longer means more work per second. The highest
+median throughput fills the track and shows the workload's unit, such as
+tasks/s or requests/s. The Go and Rust markers show whether Luthr had higher
+(↑), lower (↓), or equal (=) throughput on that workload and CPU budget.
+Failed series have no bar. The raw recordings retain the other measurements.
 
 - Use **Left** and **Right** to select a recorded CPU budget.
 - Press **Space** to pause or **Q** to quit.

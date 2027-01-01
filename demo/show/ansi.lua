@@ -303,8 +303,8 @@ local function race_comparison(canvas,x,y,runs,competitor)
     local luthr,peer = runs.luthr,runs[competitor]
     local mark,color = "—",MUTED
     if luthr and peer then
-        if luthr.wall < peer.wall then mark,color = "↑",CYAN
-        elseif luthr.wall > peer.wall then mark,color = "↓",PINK
+        if luthr.throughput > peer.throughput then mark,color = "↑",CYAN
+        elseif luthr.throughput < peer.throughput then mark,color = "↓",PINK
         else mark = "=" end
     end
     canvas:text(x,y,labels[competitor] .. mark,color,nil,true)
@@ -318,10 +318,10 @@ local function race_row(canvas,y,name,demo,reveal,focused)
     local spans,best,winner,ties = {},nil,nil,0
     for _,runtime in ipairs(ordered) do
         local run = demo.runs[runtime]
-        local time = run and run.wall
-        if time and (not best or time < best) then
-            best,winner,ties = time,runtime,1
-        elseif time and time == best then
+        local rate = run and run.throughput
+        if rate and (not best or rate > best) then
+            best,winner,ties = rate,runtime,1
+        elseif rate and rate == best then
             ties = ties+1
         end
     end
@@ -332,16 +332,16 @@ local function race_row(canvas,y,name,demo,reveal,focused)
     local width = 96
     local label = ties == 1 and labels[winner] .. " LEADS" or ("%d-WAY TIE"):format(ties)
     canvas:text(76,y+1,label,ties == 1 and colors[winner] or TEXT,nil,true)
-    canvas:text(76,y+2,Show.value(best,"ms",1e6) .. " ms",MUTED,nil,false,11)
-    race_comparison(canvas,88,y+2,demo.runs,"go")
-    race_comparison(canvas,93,y+2,demo.runs,"rust")
+    race_comparison(canvas,89,y+1,demo.runs,"go")
+    race_comparison(canvas,94,y+1,demo.runs,"rust")
+    canvas:text(76,y+2,Show.value(best,"/s",1) .. " " .. demo.unit,MUTED,nil,false,23)
     local rail = lerp(bg,TEXT,.15)
     for i,runtime in ipairs(ordered) do
         local run = demo.runs[runtime]
-        local time = run and run.wall
+        local rate = run and run.throughput
         local color = colors[runtime]
-        local length = time and math.floor(width*(best/time)*reveal) or 0
-        spans[i] = {length=length,color=time == best and color or lerp(bg,color,.65)}
+        local length = rate and best>0 and math.floor(width*(rate/best)*reveal) or 0
+        spans[i] = {length=length,color=rate == best and color or lerp(bg,color,.65)}
     end
     race_bands(canvas,99,y,width,spans,rail)
 end
@@ -354,7 +354,7 @@ function Show.dashboard(record,width,elapsed,paused,focus,extra)
     canvas:text(5,8,"LUTHR vs UPSTREAM LUA 5.5.1   /   1 CPU",CYAN,nil,true)
     canvas:text(25,9,"INCREMENTAL",MUTED,nil,true)
     canvas:text(48,9,"GENERATIONAL",MUTED,nil,true)
-    canvas:text(76,9,"WALL TIME",TEXT,nil,true)
+    canvas:text(76,9,"THROUGHPUT",TEXT,nil,true)
     for i,runtime in ipairs(ordered) do
         canvas:text(99+(i-1)*20,9,"━ " .. labels[runtime],colors[runtime],nil,true)
     end
@@ -373,7 +373,7 @@ function Show.dashboard(record,width,elapsed,paused,focus,extra)
             Show.ease((elapsed-.065*(i-1))/1.15),i == focus)
     end
     canvas:text(5,47,"Left of │ slower    Right faster",MUTED)
-    canvas:text(76,45,"LONGER = FASTER   /   Full bar = fastest for this workload",MUTED)
+    canvas:text(76,45,"LONGER = MORE WORK PER SECOND   /   Full bar = highest rate in this workload",MUTED)
     canvas:text(76,46,"Luthr vs Go and Rust    ↑ faster    ↓ slower    = tie",MUTED)
     canvas:text(4,48,"←/→ CPU budget   SPACE Pause   Q Quit",TEXT,nil,true)
     if extra then canvas:text(76,48,"TAB Saved reports",TEXT,nil,true) end
