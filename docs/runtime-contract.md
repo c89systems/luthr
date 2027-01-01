@@ -125,6 +125,16 @@ current cell. The scan discards the descriptors when it exits. A zero
 setting skips that hint, and disabling all three removes the scan cache
 frame.
 
+`LUA_ARM_LOOP_ARRAY_HINTS` and `LUA_ARM_LOOP_CAPTURE_HINTS` each accept 0
+through 8 and default to 8. They bound the array and captured-field
+descriptors used by ordinary bounded loops on AArch64 and ARMv7, independent
+of the scan hints. The descriptors borrow storage only during a native
+loop activation and validate the table layout before reuse. These inline
+layout guards use the same technique as the read-loop descriptors above.
+Together with the borrow header they require at most 1 KiB of stack.
+Zero selects ordinary lookup or store for that kind of access. With both
+zero, the generated loop allocates no borrow frame.
+
 `LUA_LOOP_BINDING_HINTS` controls one method and one capture binding
 snapshot per guarded native loop. The two snapshots and their slot indices
 use 136 bytes on 64-bit targets. Each validates the live table, collector

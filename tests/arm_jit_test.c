@@ -186,6 +186,14 @@ static const Case cases[] = {
      "return function(n) local t={0} local k=1 for i=1,n do t[k]=t[k]+i end "
      "return t[k] end",
      0},
+    {"indexed with captured fields",
+     "local step={value=1} return function(n) local t={0}; local k=1 "
+     "for i=1,n do "
+     "t[k]=t[k]+step.value; t[k]=t[k]+step.value; t[k]=t[k]+step.value; "
+     "t[k]=t[k]+step.value; t[k]=t[k]+step.value; t[k]=t[k]+step.value; "
+     "t[k]=t[k]+step.value; t[k]=t[k]+step.value; t[k]=t[k]+step.value "
+     "end return t[k] end",
+     0},
     {"constructor",
      "return function(n) local s=0 for i=1,n do local t={a=i,b=9} s=s+t.a end "
      "return s end",

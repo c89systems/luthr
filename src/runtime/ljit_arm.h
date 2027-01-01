@@ -555,6 +555,10 @@ typedef struct BorrowPlan {
   int stores;
 } BorrowPlan;
 
+_Static_assert(sizeof(LoopBorrows) + 8 * sizeof(LuaArrayBorrow) +
+               8 * sizeof(LuaCapturedField) <= 1024,
+               "ARM loop borrows fit in 1024 bytes including alignment");
+
 static BorrowPlan borrowplan (const Instruction *body, unsigned words) {
   BorrowPlan plan = {0};
   for (unsigned pc = 0; pc + 1 < words; ++pc) {
@@ -566,8 +570,10 @@ static BorrowPlan borrowplan (const Instruction *body, unsigned words) {
   }
   /* Array hints check the index on every read. A captured field hint
   ** relies on the key at its instruction, so it needs a dedicated slot. */
-  if (plan.arrays > 8) plan.arrays = 8;
-  if (plan.captures > 8) plan.captures = 8;
+  if (plan.arrays > LUA_ARM_LOOP_ARRAY_HINTS)
+    plan.arrays = LUA_ARM_LOOP_ARRAY_HINTS;
+  if (plan.captures > LUA_ARM_LOOP_CAPTURE_HINTS)
+    plan.captures = LUA_ARM_LOOP_CAPTURE_HINTS;
   if (plan.arrays || plan.captures)
     plan.bytes = (sizeof(LoopBorrows) + plan.arrays * sizeof(LuaArrayBorrow) +
                   plan.captures * sizeof(LuaCapturedField) + 15) & ~15u;
@@ -742,7 +748,7 @@ static int emitfor (Emitter *e, const Proto *p, const LuaLoopSite *site,
         budget(e, 1);
         framearg(e);
         immediate(e, 1, pc);
-        if (plan.bytes) scratch(e, 2, 0);
+        if (plan.arrays || (op == OP_SETFIELD && plan.bytes)) scratch(e, 2, 0);
         else immediate(e, 2, 0);
         if (op == OP_SETFIELD)
           immediate(e, 3, cast_uint(luaV_recordfield(p, site->pc + cast_int(pc))));
@@ -847,7 +853,7 @@ static __attribute__((noinline)) int emitloop (const Proto *p,
     if (!emitfor(&e, p, site, plan)) return 0;
   }
   e.labels[EXIT_LABEL] = e.count;
-  if (plan.stores) {
+  if (plan.stores && plan.arrays) {
     move(&e, 0, THREAD);
     scratch(&e, 1, 0);
     call(&e, cast(uintptr_t, endindexbatch));

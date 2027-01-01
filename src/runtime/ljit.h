@@ -18,6 +18,16 @@ enum LuaLoopAccess {
 _Static_assert(LUA_LOOP_BINDING_HINTS == 0 || LUA_LOOP_BINDING_HINTS == 1,
                "loop binding hints must be 0 or 1");
 
+#ifndef LUA_ARM_LOOP_ARRAY_HINTS
+#define LUA_ARM_LOOP_ARRAY_HINTS 8
+#endif
+#ifndef LUA_ARM_LOOP_CAPTURE_HINTS
+#define LUA_ARM_LOOP_CAPTURE_HINTS 8
+#endif
+_Static_assert(LUA_ARM_LOOP_ARRAY_HINTS >= 0 && LUA_ARM_LOOP_ARRAY_HINTS <= 8 &&
+               LUA_ARM_LOOP_CAPTURE_HINTS >= 0 && LUA_ARM_LOOP_CAPTURE_HINTS <= 8,
+               "ARM loop hint capacities must be between 0 and 8");
+
 typedef struct LuaLoopBindings {
   LuaLoopBinding method, capture;
 } LuaLoopBindings;
