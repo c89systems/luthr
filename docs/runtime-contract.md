@@ -135,6 +135,17 @@ Together with the borrow header they require at most 1 KiB of stack.
 Zero selects ordinary lookup or store for that kind of access. With both
 zero, the generated loop allocates no borrow frame.
 
+`LUA_DARWIN_JIT_SLOTS` accepts 0 through 128 and defaults to 128 on Apple
+Silicon. Native prototypes share one process-wide `MAP_JIT` mapping divided
+into 16 KiB slots, for at most 2 MiB of executable address space plus 128
+bytes of occupancy metadata and the pool's lock and counters. The single
+mapping supports hardened processes. The pool lock serializes publication
+and release. Unloading a prototype returns its slot for reuse, and releasing
+the last live slot tears down the mapping. Exhaustion uses the existing
+portable or VM path for the affected prototype. Zero reserves no mapping and
+always uses those paths. The Apple Silicon diagnostic compares generated
+and portable execution and exercises exhaustion and reclamation.
+
 `LUA_LOOP_BINDING_HINTS` controls one method and one capture binding
 snapshot per guarded native loop. The two snapshots and their slot indices
 use 136 bytes on 64-bit targets. Each validates the live table, collector

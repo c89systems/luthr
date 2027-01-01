@@ -5,6 +5,7 @@
 #include "ljit.h"
 
 #if LUA_ARM_JIT
+#if LUA_DARWIN_JIT_SLOTS > 0
 #include <libkern/OSCacheControl.h>
 #include <pthread.h>
 #include <sys/mman.h>
@@ -13,7 +14,7 @@
 /* A hardened process can have just one MAP_JIT mapping. Share it across
 ** states, keep the metadata outside executable storage and return it when
 ** the last prototype is freed. Exhaustion leaves the portable path live. */
-enum { SLOT_BYTES = 16384, SLOTS = 128 };
+enum { SLOT_BYTES = 16384, SLOTS = LUA_DARWIN_JIT_SLOTS };
 static pthread_mutex_t arena_lock = PTHREAD_MUTEX_INITIALIZER;
 static unsigned char *arena;
 static unsigned live;
@@ -101,4 +102,16 @@ void luaJ_releasecode (void *code) {
   release(cast_uint((cast(unsigned char *, code) - arena) / SLOT_BYTES));
   pthread_mutex_unlock(&arena_lock);
 }
+#else
+uintptr_t luaJ_publishcode (const Proto *p, LuaLoopSite *site) {
+  UNUSED(p);
+  UNUSED(site);
+  return LUA_LOOP_UNAVAILABLE;
+}
+
+void luaJ_releasecode (void *code) {
+  lua_assert(code == NULL);
+  UNUSED(code);
+}
+#endif
 #endif

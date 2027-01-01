@@ -403,6 +403,11 @@ l_sinline uintptr_t luaJ_calltarget (const Proto *p, const Instruction *at,
 #endif
 LUAI_FUNC int luaJ_integertrace (const Proto *p, int start, int end);
 #if defined(__APPLE__) && LUA_ARM_JIT
+#ifndef LUA_DARWIN_JIT_SLOTS
+#define LUA_DARWIN_JIT_SLOTS 128
+#endif
+_Static_assert(LUA_DARWIN_JIT_SLOTS >= 0 && LUA_DARWIN_JIT_SLOTS <= 128,
+               "Darwin JIT slot capacity must be between 0 and 128");
 LUAI_FUNC uintptr_t luaJ_publishcode (const Proto *, LuaLoopSite *);
 LUAI_FUNC void luaJ_releasecode (void *);
 #endif

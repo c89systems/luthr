@@ -104,6 +104,19 @@ jobs:
       - name: Compare Apple Silicon native code and fallback execution
         run: '"$BUILD_DIR/arm_jit_test" --measure'
 
+      - name: Exercise disabled and one-slot executable pools
+        run: |
+          for slots in 0 1; do
+            dir="$BUILD_DIR-jit-slots-$slots"
+            cmake -S . -B "$dir" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_TOOLCHAIN_FILE="$PWD/cmake/toolchains/darwin.cmake" \
+              -DCPKT_LIFECYCLE_SCRIPTS_DIR="$LIFECYCLE_SCRIPTS_DIR" \
+              -DLUTHR_TARGET=arm64-apple-darwin -DBUILD_TESTING=ON \
+              "-DCMAKE_C_FLAGS=-DLUA_DARWIN_JIT_SLOTS=$slots"
+            cmake --build "$dir" --target arm_jit_test --parallel 3
+            ctest --test-dir "$dir" -R '^arm_jit$' --output-on-failure --no-tests=error
+          done
+
       - name: Run correctness checks
         run: |
           ctest --test-dir "$BUILD_DIR" -LE '^(demo_network|install|performance_basic|performance_gate)$' \

@@ -136,6 +136,42 @@ static lua_State *warmup(LuaLoopSite **loop) {
   return L;
 }
 
+#if defined(__APPLE__)
+static void checkpool(void) {
+  enum { slots = LUA_DARWIN_JIT_SLOTS };
+  lua_State *states[slots + 1];
+  LuaLoopSite *sites[slots + 1];
+  for (int i = 0; i <= slots; i++) {
+    states[i] = warmup(&sites[i]);
+    if (i < slots) {
+      require(sites[i]->allocation && sites[i]->codesize == 16384);
+      for (int j = 0; j < i; j++)
+        require(sites[i]->allocation != sites[j]->allocation);
+    } else {
+      require(sites[i]->entry == (uintptr_t)luaJ_readloop);
+      require(!sites[i]->allocation && !sites[i]->codesize);
+    }
+  }
+  lua_Integer expected = run(states[slots], 8192, 17);
+  require(luaL_dostring(states[slots], "debug.sethook(function() end, '', 19)") == LUA_OK);
+  require(run(states[slots], 8192, 17) == expected);
+#if LUA_DARWIN_JIT_SLOTS > 0
+  require(run(states[0], 8192, 17) == expected);
+  uintptr_t freed = (uintptr_t)sites[slots - 1]->allocation;
+  lua_close(states[slots - 1]);
+  states[slots - 1] = warmup(&sites[slots - 1]);
+  require(sites[slots - 1]->allocation);
+  if (slots > 1) {
+    require((uintptr_t)sites[slots - 1]->allocation == freed);
+    require(run(states[0], 8192, 17) == expected);
+  }
+  require(run(states[slots - 1], 8192, 17) == expected);
+#endif
+  for (int i = 0; i <= slots; i++)
+    lua_close(states[i]);
+}
+#endif
+
 /* Compare independent copies so that a fallback plan and native code
  * never share ownership of the same site. Each body takes the number of
  * iterations and a C callback, and produces an exactly representable sum. */
@@ -366,6 +402,10 @@ int main(int argc, char **argv) {
   require(!denied);
   fprintf(stderr, "Apple JIT protection: %s\n",
           pthread_jit_write_protect_supported_np() ? "per-thread" : "per-page");
+  if (!timed || LUA_DARWIN_JIT_SLOTS < 128)
+    checkpool();
+  if (LUA_DARWIN_JIT_SLOTS < 128)
+    return 0;
 #endif
   LuaLoopSite *site;
   lua_State *L = warmup(&site);
@@ -379,18 +419,6 @@ int main(int argc, char **argv) {
             site->entry > (uintptr_t)LUA_LOOP_UNAVAILABLE);
     require(site->entry != (uintptr_t)luaJ_readloop);
   }
-#if defined(__APPLE__)
-  /* Recycle code pages while the original entry remains callable. */
-  lua_Integer expected = run(L, 8192, 17);
-  for (int i = 0; i < 2; ++i) {
-    LuaLoopSite *other;
-    lua_State *second = warmup(&other);
-    require(other->allocation && other->allocation != site->allocation);
-    require(run(second, 8192, 17) == expected);
-    lua_close(second);
-    require(run(L, 8192, 17) == expected);
-  }
-#endif
   compare(L, site, timed);
   lua_settop(L, 0);
   lua_gc(L, LUA_GCCOLLECT);

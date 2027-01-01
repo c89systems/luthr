@@ -193,7 +193,7 @@ typedef struct LuaScanCache {
 } LuaScanCache;
 
 #define LUA_SCAN_FRAME_BYTES(alignment) \
-  ((LUA_SCAN_FIELDS || LUA_SCAN_CAPTURES || LUA_SCAN_ARRAY_HINT) \
+  ((LUA_SCAN_FIELDS != 0 || LUA_SCAN_CAPTURES != 0 || LUA_SCAN_ARRAY_HINT != 0) \
      ? (sizeof(LuaScanCache) + (alignment) - 1) & ~cast_sizet((alignment) - 1) : 0)
 
 /* Only read loops call scanshort and scanindex. Entry checks tracing
