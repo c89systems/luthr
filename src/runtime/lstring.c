@@ -641,6 +641,8 @@ _Static_assert(_Alignof(LuaStringCache) >= _Alignof(LuaRegistryField),
                "registry field alignment");
 _Static_assert(LUA_RECENT_STRING_HINT == 0 || LUA_RECENT_STRING_HINT == 1,
                "recent string hint must be 0 or 1");
+_Static_assert(LUA_IMMUTABLE_NATIVE_STRING_HINT == 0 || LUA_IMMUTABLE_NATIVE_STRING_HINT == 1,
+               "immutable native string hint must be 0 or 1");
 _Static_assert(LUA_REGISTRY_FIELDS >= 0 && LUA_REGISTRY_FIELDS <= 4 &&
                LUA_HOST_REGISTRY_FIELDS >= 0 && LUA_HOST_REGISTRY_FIELDS <= 16 &&
                (LUA_REGISTRY_FIELDS & (LUA_REGISTRY_FIELDS - 1)) == 0 &&

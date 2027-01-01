@@ -153,8 +153,6 @@ enum { LUA_FIELD_HINTS = 8 };
 #ifndef LUA_IMMUTABLE_NATIVE_STRING_HINT
 #define LUA_IMMUTABLE_NATIVE_STRING_HINT 1
 #endif
-_Static_assert(LUA_IMMUTABLE_NATIVE_STRING_HINT == 0 || LUA_IMMUTABLE_NATIVE_STRING_HINT == 1,
-               "immutable native string hint must be 0 or 1");
 #ifndef LUA_REGISTRY_REFERENCE_HINTS
 #define LUA_REGISTRY_REFERENCE_HINTS 1
 #endif

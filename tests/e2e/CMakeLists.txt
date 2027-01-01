@@ -532,30 +532,46 @@ foreach(case IN ITEMS "big;2;1;3" "big;17;65;611065" "big;101;1;5151"
     "${demo_dir}/common/luthr/messages.lua" ${workload} ${actors} 1 ${steps})
 endforeach()
 if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CROSSCOMPILING_EMULATOR)
+  # The packaged interpreter expects the system loader. Demos run directly on
+  # the build host, including on hosts without the target toolchain's loader.
+  set(demo_cli_target ${cli_test_target})
+  if(LUTHR_COMPILER_LAUNCH)
+    set(demo_cli_target luthr_test_host)
+  endif()
+  set(demo_cli "$<TARGET_FILE:${demo_cli_target}>")
   add_test(NAME benchmark_show_data COMMAND "${CMAKE_COMMAND}" -E env --unset=BENCH_SLOTS
-    "$<TARGET_FILE:${cli_test_target}>" -E "${CMAKE_CURRENT_SOURCE_DIR}/benchmark_show.lua"
-    "${PROJECT_SOURCE_DIR}" "$<TARGET_FILE:${cli_test_target}>" "${CMAKE_CURRENT_BINARY_DIR}")
+    "${demo_cli}" -E "${CMAKE_CURRENT_SOURCE_DIR}/benchmark_show.lua"
+    "${PROJECT_SOURCE_DIR}" "${demo_cli}" "${CMAKE_CURRENT_BINARY_DIR}")
   set_tests_properties(benchmark_show_data PROPERTIES LABELS "benchmark;demo_benchmark;smoke" TIMEOUT 15)
+  set(skynet_command bash "${skynet_dir}/run.sh" "${demo_cli}" "$<TARGET_FILE:compat_fixture>")
+  add_test(NAME benchmark_skynet_harness COMMAND "${CMAKE_COMMAND}" -E env
+    --unset=BENCH_SLOTS --unset=SKYNET_SLOTS SKYNET_LEAVES=100 SKYNET_BATCH=1
+    SKYNET_SAMPLES=1 SKYNET_RUNTIMES=luthr SKYNET_TIMEOUT=10
+    ${skynet_command} "${CMAKE_CURRENT_BINARY_DIR}/skynet-harness")
+  set_tests_properties(benchmark_skynet_harness PROPERTIES LABELS "benchmark;demo_benchmark;smoke" TIMEOUT 30)
   if(Python3_VERSION VERSION_GREATER_EQUAL 3.11)
     add_test(NAME skynet_python3
       COMMAND "${Python3_EXECUTABLE}" -E -s -B "${skynet_dir}/python3/test_skynet.py")
     set_tests_properties(skynet_python3 PROPERTIES LABELS "benchmark;demo_benchmark" TIMEOUT 60)
     add_test(NAME messages_suite COMMAND "${Python3_EXECUTABLE}" -I -B
-      "${demo_dir}/common/test_suite.py" "$<TARGET_FILE:${cli_test_target}>"
+      "${demo_dir}/common/test_suite.py" "${demo_cli}"
       "$<TARGET_FILE:compat_fixture>")
     set_tests_properties(messages_suite PROPERTIES LABELS "benchmark;demo_benchmark" TIMEOUT 120)
   endif()
-  foreach(workload IN ITEMS skynet big thread_ring ping_pong bounded_buffer snapshot mandelbrot
+  add_custom_target(benchmark_skynet
+    COMMAND ${skynet_command} "${PROJECT_BINARY_DIR}/benchmarks/skynet"
+    DEPENDS ${demo_cli_target} compat_fixture VERBATIM USES_TERMINAL)
+  foreach(workload IN ITEMS big thread_ring ping_pong bounded_buffer snapshot mandelbrot
       policy_engine fairness wakeup_storm allocation_churn)
     add_custom_target(benchmark_${workload}
-      COMMAND bash "${demo_dir}/${workload}/run.sh" "$<TARGET_FILE:luthr>"
+      COMMAND bash "${demo_dir}/${workload}/run.sh" "${demo_cli}"
         "$<TARGET_FILE:compat_fixture>" "${PROJECT_BINARY_DIR}/benchmarks/${workload}"
-      DEPENDS luthr compat_fixture VERBATIM USES_TERMINAL)
+      DEPENDS ${demo_cli_target} compat_fixture VERBATIM USES_TERMINAL)
   endforeach()
   add_custom_target(benchmark_suite
-    COMMAND bash "${demo_dir}/common/suite.sh" "$<TARGET_FILE:luthr>"
+    COMMAND bash "${demo_dir}/common/suite.sh" "${demo_cli}"
       "$<TARGET_FILE:compat_fixture>" "${PROJECT_BINARY_DIR}/benchmarks"
-    DEPENDS luthr compat_fixture VERBATIM USES_TERMINAL)
+    DEPENDS ${demo_cli_target} compat_fixture VERBATIM USES_TERMINAL)
 endif()
 
 set(suite_source "${CMAKE_CURRENT_BINARY_DIR}/official-source/lua-5.5.1-tests")
@@ -642,16 +658,16 @@ add_custom_target(benchmark_lua
 if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CROSSCOMPILING_EMULATOR)
   set(show_arguments --cmake "${CMAKE_COMMAND}" --build-dir "${PROJECT_BINARY_DIR}"
     --target "${LUTHR_TARGET}" --config "${CMAKE_BUILD_TYPE}"
-    --luthr "$<TARGET_FILE:luthr>" --library "$<TARGET_FILE:luthr_shared>"
+    --luthr "${demo_cli}" --library "$<TARGET_FILE:luthr_shared>"
     --clock "$<TARGET_FILE:compat_fixture>"
     --lua "$<TARGET_FILE:benchmark_luthr>" --upstream "$<TARGET_FILE:benchmark_upstream>"
     --reference-library "$<TARGET_FILE:upstream_lua_reference>")
-  set(show_command "$<TARGET_FILE:luthr>" -E "${PROJECT_SOURCE_DIR}/animated_demo.lua" ${show_arguments})
+  set(show_command "${demo_cli}" -E "${PROJECT_SOURCE_DIR}/animated_demo.lua" ${show_arguments})
   add_custom_target(benchmark_show COMMAND ${show_command}
-    DEPENDS luthr benchmark_upstream benchmark_luthr compat_fixture
+    DEPENDS ${demo_cli_target} benchmark_upstream benchmark_luthr compat_fixture
     VERBATIM USES_TERMINAL)
   add_custom_target(benchmark_show_capture COMMAND ${show_command} --capture-only
-    DEPENDS luthr benchmark_upstream benchmark_luthr compat_fixture
+    DEPENDS ${demo_cli_target} benchmark_upstream benchmark_luthr compat_fixture
     VERBATIM USES_TERMINAL)
 endif()
 

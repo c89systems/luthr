@@ -13,8 +13,12 @@ mkdir -p "$build"
     sha256sum "$luthr" "$clock" common/{run.sh,build.sh,summary.awk} common/python3/rendezvous.py \
         go.mod "$src"/{go/*.go,dotnet/*.cs,dotnet/*.csproj,rust/Cargo.toml,rust/Cargo.lock,rust/src/main.rs} \
         "$src/luthr/$program.lua" "$src/python3/$program.py" "$workload/run.sh"
-    if [[ -f ${luthr%/*}/libluthr.so.0 ]]; then
-        sha256sum "${luthr%/*}/libluthr.so.0"
+    library=${luthr%/*}/libluthr.so.0
+    if [[ ${luthr##*/} == luthr_test_host ]]; then
+        library=${luthr%/*}/../libluthr.so.0
+    fi
+    if [[ -f $library ]]; then
+        sha256sum "$library"
     fi
     if [[ $src == common ]]; then
         sha256sum common/{luthr/rounds.lua,go/rounds/rounds.go,rust/src/rounds.rs,python3/rounds.py}
