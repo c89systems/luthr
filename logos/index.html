@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#000000">
+  <title>LUTHR</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="luthr.css">
+  <script defer blocking="render" src="../3x3/cube.js"></script>
+  <script defer blocking="render" src="solve.js"></script>
+</head>
+<body>
+  <a class="brand" href="/" aria-label="C89 Systems home"><img src="../assets/logos/c89-systems.svg" alt="C89 Systems" width="175" height="56"></a>
+  <main>
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="-430 -402 860 804" role="img" aria-label="LUTHR">
+      <defs>
+        <!-- Each face is 600 units square. Match the cap height and
+             margins at the fold, with more room before the L. -->
+        <path id="lu" d="M116 157H192V373H298V443H116Z
+          M314 157H390V331Q390 378 437 378T484 331V157H560V331
+          Q560 449 437 449T314 331Z"/>
+        <path id="thr" fill-rule="evenodd" d="M40 157H193V227H152V443H81V227H40Z
+          M206 157H273V263H313V157H380V443H313V333H273V443H206Z
+          M396 157H477Q556 157 556 244Q556 299 521 320L560 443H488L462 338V443H396Z
+          M462 220V281H473Q492 281 492 250Q492 220 473 220Z"/>
+        <!-- A little bleed keeps antialiasing from cutting hairlines through the ink. -->
+        <clipPath id="tile"><rect x="-102" y="-102" width="204" height="204"/></clipPath>
+      </defs>
+      <g id="mark" fill="white">
+        <path fill="black" stroke="white" stroke-width="10" stroke-linejoin="round"
+          d="M-424.26 -290.46 0 -396.54 424.26 -290.46V290.46L0 396.54 -424.26 290.46Z
+             M-424.26 -290.46 0 -184.38 424.26 -290.46M0 -184.38V396.54"/>
+        <use href="#lu" transform="matrix(.7071 .1768 0 .9682 -424.26 -290.46)"/>
+        <use href="#thr" transform="matrix(.7071 -.1768 0 .9682 0 -184.38)"/>
+      </g>
+    </svg>
+    <a href="https://github.com/c89systems/luthr"><img src="../vectis/assets/github.svg" alt="" width="24" height="24">https://github.com/c89systems/luthr</a>
+    <blockquote>“Luthr is the first known <span>free-threaded</span> Lua runtime combining true multicore execution within a single Lua VM, M:N task scheduling and concurrent blocking native calls.”</blockquote>
+  </main>
+</body>
+</html>
