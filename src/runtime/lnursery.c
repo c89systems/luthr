@@ -58,7 +58,9 @@ static void indexroots (lua_State *L) {
 
 static void clearroots (lua_State *L) {
   LuaTaskHeap *heap = &L->task_owner->heap;
+#if LUA_TASK_FINALIZER_HINT
   heap->finalizing_meta = NULL;
+#endif
   heap->trace = (LuaNurseryTrace){0};
   L->task_mark_scan = 0;
   L->task_nursery_pending = 0;
@@ -717,7 +719,9 @@ l_sinline int tryretaintaskroot (lua_State *L, GCObject *value, uintptr_t flags)
 }
 
 int luaC_trybindtaskmeta (lua_State *L, Udata *userdata, Table *mt, int cached) {
+#if LUA_TASK_FINALIZER_HINT
   LuaTaskHeap *heap;
+#endif
   global_State *g = G(L);
   GCObject *owner = obj2gco(userdata);
   uint64_t layout, order = 0;
@@ -726,14 +730,20 @@ int luaC_trybindtaskmeta (lua_State *L, Udata *userdata, Table *mt, int cached) 
       (g->gcstp & GCSTPCLS) ||
       !(luaA_tableowner(mt) & LUA_OBJECT_SHARED))
     return 0;
+#if LUA_TASK_FINALIZER_HINT
   heap = &L->task_owner->heap;
+#endif
   layout = __atomic_load_n(&mt->sequence, __ATOMIC_ACQUIRE);
   if (layout & 1) return 0;
   /* A retained strong metatable cannot lose __gc without a layout
   ** change. The carrier alone can validate this fact, but following
   ** the hash on a miss requires a storage ticket. */
+#if LUA_TASK_FINALIZER_HINT
   hit = mt == heap->finalizing_meta &&
         luaH_equallayout(layout, heap->finalizing_layout);
+#else
+  hit = 0;
+#endif
   registergc = !tofinalize(owner);
   if (!hit) {
     TValue method;
@@ -747,10 +757,12 @@ int luaC_trybindtaskmeta (lua_State *L, Udata *userdata, Table *mt, int cached) 
   if (!luaH_samelayout(mt, layout)) return 0;
   if (!hit || L->task_mark_scan != 0) {
     if (!tryretaintaskroot(L, obj2gco(mt), 0)) return 0;
+#if LUA_TASK_FINALIZER_HINT
     if (registergc && __atomic_load_n(&mt->metatable, __ATOMIC_ACQUIRE) == NULL) {
       heap->finalizing_meta = mt;
       heap->finalizing_layout = layout;
     }
+#endif
   }
   luaA_storeudatameta(userdata, mt);
   if (registergc) {
@@ -1091,7 +1103,9 @@ static void prunetaskroots (lua_State *L, int prune_cached) {
     else luaC_traceobject(L, luaC_taskrootat(L, i));
   }
   if (count != L->task_owner->heap.root_count) {
+#if LUA_TASK_FINALIZER_HINT
     L->task_owner->heap.finalizing_meta = NULL;
+#endif
     L->task_owner->heap.root_count = count;
     indexroots(L);
   }

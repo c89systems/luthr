@@ -2294,6 +2294,7 @@ FIELD_SEQUENCE int luaD_loopstorage (LuaLoopFrame *frame) {
 ** the ticket still protects the nodes. Only the VM-owned writer survives. */
 FIELD_SEQUENCE int luaD_loopbinding (LuaLoopFrame *frame, Table *table,
                                      TString *key, TValue *dst, int method) {
+#if LUA_LOOP_BINDING_HINTS
   LuaLoopBinding *cache;
   unsigned *hint = method ? &frame->index_hint : &frame->capture_hint;
   global_State *g = G(frame->thread);
@@ -2324,6 +2325,11 @@ FIELD_SEQUENCE int luaD_loopbinding (LuaLoopFrame *frame, Table *table,
     }
   }
   return 1;
+#else
+  unsigned hint = UINT_MAX;
+  if (frame->access == LUA_LOOP_GUARDED && !luaD_loopstorage(frame)) return 0;
+  return luaH_readcallfield(table, key, &hint, dst, method);
+#endif
 }
 
 l_sinline lua_CFunction loopindexmethod (LuaLoopFrame *frame, Udata *object) {
@@ -2332,7 +2338,8 @@ l_sinline lua_CFunction loopindexmethod (LuaLoopFrame *frame, Udata *object) {
   const LuaLoopBindings *cache = frame->bindings;
   lua_CFunction function;
   if (table == NULL || (version & 1)) return NULL;
-  if (cache && luaH_callcurrent(G(frame->thread), &cache->method, table))
+  if (LUA_LOOP_BINDING_HINTS && cache &&
+      luaH_callcurrent(G(frame->thread), &cache->method, table))
     function = fvalue(&cache->method.value);
   else {
     TValue value;

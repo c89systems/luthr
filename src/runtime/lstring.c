@@ -423,7 +423,8 @@ TString *luaS_trylongstr (lua_State *L, const char *str, size_t len, int *fresh)
         }
         /* An immutable hit may still be reachable through a Lua capture.
         ** Never grant the caller a fresh-string observation for it. */
-        if (memcmp(getlngstr(ts), str, len) == 0) return ts;
+        if (LUA_IMMUTABLE_NATIVE_STRING_HINT &&
+            memcmp(getlngstr(ts), str, len) == 0) return ts;
       }
     }
   }

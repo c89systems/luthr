@@ -12,6 +12,12 @@ enum LuaLoopAccess {
   LUA_LOOP_GUARDED     /* upgrade before borrowing separate table storage */
 };
 
+#ifndef LUA_LOOP_BINDING_HINTS
+#define LUA_LOOP_BINDING_HINTS 1
+#endif
+_Static_assert(LUA_LOOP_BINDING_HINTS == 0 || LUA_LOOP_BINDING_HINTS == 1,
+               "loop binding hints must be 0 or 1");
+
 typedef struct LuaLoopBindings {
   LuaLoopBinding method, capture;
 } LuaLoopBindings;

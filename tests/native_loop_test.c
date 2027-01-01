@@ -4,6 +4,7 @@
 #include "ljit.h"
 #include "lmempage.h"
 #include "lscheduler.h"
+#include "lstring.h"
 #include "ltable.h"
 #include "ltableaccess.h"
 #include "lualib.h"
@@ -2097,6 +2098,43 @@ static int method_lookup(lua_State *L) {
   return 1;
 }
 
+static void check_guarded_bindings(lua_State *L) {
+  LuaLoopBindings bindings = {0};
+  LuaLoopFrame frame = {.thread = L, .bindings = &bindings};
+  TString *key;
+  Table *table;
+  lua_createtable(L, 0, 2);
+  lua_pushcfunction(L, first_method);
+  lua_setfield(L, -2, "step");
+  lua_lock(L);
+  table = hvalue(s2v(L->top.p - 1));
+  luaA_share(L, obj2gco(table));
+  key = luaS_newliteral(L, "step");
+  for (int method = 0; method <= 1; method++) {
+    TValue function;
+    const LuaLoopBinding *binding = method ? &bindings.method : &bindings.capture;
+    frame.access = LUA_LOOP_GUARDED;
+    require(luaD_loopbinding(&frame, table, key, &function, method));
+    require(fvalue(&function) == first_method);
+    require((binding->table != 0) == LUA_LOOP_BINDING_HINTS);
+    require((frame.access == LUA_LOOP_GUARDED) == LUA_LOOP_BINDING_HINTS);
+  }
+  lua_unlock(L);
+  lua_pushcfunction(L, next_method);
+  lua_setfield(L, -2, "step");
+  lua_lock(L);
+  for (int method = 0; method <= 1; method++) {
+    TValue function;
+    const LuaLoopBinding *binding = method ? &bindings.method : &bindings.capture;
+    require(!luaH_callcurrent(G(L), binding, table));
+    frame.access = LUA_LOOP_GUARDED;
+    require(luaD_loopbinding(&frame, table, key, &function, method));
+    require(fvalue(&function) == next_method);
+  }
+  lua_unlock(L);
+  lua_pop(L, 1);
+}
+
 static void check_native_methods(lua_State *L) {
   LuaScheduler scheduler = {0};
   const LClosure *loop;
@@ -3803,6 +3841,7 @@ int main(int argc, char **argv) {
     check_native_string_lifetime(L);
   } else if (collector_case(L, argv[1], "native_methods_")) {
     check_native_methods(L);
+    check_guarded_bindings(L);
   } else {
     require(deny_execute || strcmp(argv[1], "serial") == 0);
     check_serial(L);

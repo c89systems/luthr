@@ -334,7 +334,8 @@ l_sinline int readloopfield (LuaLoopFrame *frame, TValue *dst, unsigned index,
     Table *t = hvalue(&table);
     const LuaLoopBindings *cache = frame->bindings;
     TValue function;
-    if (cache && cache->capture.key == cast(uintptr_t, tsvalue(key)) &&
+    if (LUA_LOOP_BINDING_HINTS && cache &&
+        cache->capture.key == cast(uintptr_t, tsvalue(key)) &&
         luaH_callcurrent(G(frame->thread), &cache->capture, t)) {
       setobj(frame->thread, dst, &cache->capture.value);
       return 1;

@@ -985,7 +985,7 @@ static __attribute__((noinline)) const char *pushlstringlocked (
       ttisLclosure(s2v(L->top.p - 1)) &&
       !luaA_local(L, gcvalue(s2v(L->top.p - 1)))) {
     ts = luaS_newlstr(L, s, len);
-    if (L->strcache != NULL) {
+    if (LUA_IMMUTABLE_NATIVE_STRING_HINT && L->strcache != NULL) {
       L->strcache->native_string = ts;
       L->strcache->native_string_epoch = G(L)->strcache_epoch;
     }
@@ -2030,7 +2030,7 @@ static __attribute__((noinline)) void setnamedmetalocked (
 
 void luaA_setnamedmeta (lua_State *L, const char *name) {
   TValue value;
-  if (luaX_trycarrier(L, LUA_MARK_ACTIVE | LUA_MARK_ARMING)) {
+  if (LUA_TASK_FINALIZER_HINT && luaX_trycarrier(L, LUA_MARK_ACTIVE | LUA_MARK_ARMING)) {
     int bound = !isLua(L->ci) && L->top.p > L->ci->func.p + 1 &&
       ttisfulluserdata(s2v(L->top.p - 1)) &&
       luaA_cachedregistryfield(L, name, &value) && ttistable(&value) &&

@@ -17,6 +17,12 @@ typedef struct LuaNurseryTrace {
   size_t offset;
 } LuaNurseryTrace;
 
+#ifndef LUA_TASK_FINALIZER_HINT
+#define LUA_TASK_FINALIZER_HINT 1
+#endif
+_Static_assert(LUA_TASK_FINALIZER_HINT == 0 || LUA_TASK_FINALIZER_HINT == 1,
+               "task finalizer hint must be 0 or 1");
+
 /* This state belongs to one admission, including all of its yields.
 ** The stack gate protects the nursery and its outgoing roots. */
 typedef struct LuaTaskHeap {
@@ -41,8 +47,10 @@ typedef struct LuaTaskHeap {
   size_t page_bytes;
   struct LuaAllocPage *spare;  /* raw backing borrowed during a callback */
   LuaNurseryTrace trace;
+#if LUA_TASK_FINALIZER_HINT
   Table *finalizing_meta;  /* borrowed from the root directory */
   uint64_t finalizing_layout;
+#endif
 } LuaTaskHeap;
 
 typedef struct LuaTaskRoot {

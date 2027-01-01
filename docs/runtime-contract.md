@@ -96,9 +96,12 @@ callback stacks and accepts 0, 1, 2, 4, 8 and 16, defaulting to 16. Host-entry
 stacks use this capacity whether or not they hold the VM cache loan. Each
 entry stores validated lookup metadata. A zero capacity goes straight to
 the registry. `LUA_RECURSIVE_FIELD_HINTS` controls one packed word of
-field positions per eligible compiled prototype. `LUA_CALLBACK_SLOT_HINT`
-controls one stamped registration-slot hint per provider thread.
-Both accept 0 or 1 and default to 1. Zero disables reuse across calls.
+field positions per eligible compiled prototype and up to four positions
+and layout pointers per native activation. Generated reads validate the live
+layout before using a position. Zero disables both forms of retention
+and selects uncached field lowering. `LUA_CALLBACK_SLOT_HINT` controls
+one stamped registration-slot hint per provider thread. Both accept 0 or
+1 and default to 1.
 
 `LUA_SCAN_FIELD_HINTS` accepts 0 through 4 and defaults to 4.
 `LUA_SCAN_CAPTURE_HINTS` accepts 0 through 2 and defaults to 2.
@@ -112,6 +115,18 @@ Every probe validates the relevant layout and binding and reads the
 current cell. The scan discards the descriptors when it exits. A zero
 setting skips that hint, and disabling all three removes the scan cache
 frame.
+
+`LUA_LOOP_BINDING_HINTS` controls one method and one capture binding
+snapshot per guarded native loop. The two snapshots and their slot indices
+use 136 bytes on 64-bit targets. Each validates the live table, collector
+epoch, layout and writer revision. They borrow storage for the activation.
+Zero resolves the current binding under storage admission on every use.
+
+`LUA_TASK_FINALIZER_HINT` controls one metatable pointer and layout per task
+heap, occupying 16 bytes on 64-bit targets. It borrows the metatable from
+the nursery's bounded root directory. Layout changes invalidate the
+prediction and root pruning or heap teardown clears it. Zero reads the live
+`__gc` binding under storage admission.
 
 `LUA_REGISTRY_REFERENCE_HINTS` controls one integer lookup position per
 participating stack and one free-list position per reference directory.
@@ -127,6 +142,14 @@ the borrower returns it. The allocation-page loan has its own bounds.
 `LUA_RECENT_STRING_HINT` controls one weak short-string pointer per API
 string cache. A hit checks the current input bytes and collection epoch.
 Both accept 0 or 1 and default to 1.
+
+`LUA_IMMUTABLE_NATIVE_STRING_HINT` controls reuse of one weak immutable
+long string in the stack's existing native string slot. Its complete Lua
+object fits in the 512-byte small-object class. An epoch and a byte-for-byte
+comparison validate a hit, as in Lua's weak API string cache. Zero keeps
+shared-heap allocation and single-use recycling available. The loop binding,
+task finalizer and immutable native string switches accept 0 or 1 and
+default to 1.
 
 `LUA_PATTERN_PLAN_CACHE` sets the number of parsed pattern plans held per
 OS thread. It accepts 0 through 8 and defaults to 8. Each entry holds up

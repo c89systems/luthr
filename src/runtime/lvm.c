@@ -1637,7 +1637,7 @@ int luaV_trylooprecord (LuaLoopFrame *frame, const LuaRecordSite *record,
 ** ordinary interpreter entries do not reserve space for them. */
 static __attribute__((noinline)) unsigned runnativeloop (lua_State *L,
     CallInfo *ci, const Instruction *ip, LuaLoopCode native, unsigned flags) {
-#if LUA_CARRIER_STORAGE && !defined(HARDSTACKTESTS)
+#if LUA_CARRIER_STORAGE && !defined(HARDSTACKTESTS) && LUA_LOOP_BINDING_HINTS
   LuaLoopBindings bindings;
 #endif
   unsigned resume;
@@ -1650,8 +1650,10 @@ static __attribute__((noinline)) unsigned runnativeloop (lua_State *L,
   /* Only GETFIELD and GETTABUP can need separate table storage.
   ** Both can acquire it on a miss before borrowing that storage. */
   else if ((flags & ~LUA_LOOP_NATIVE_CALLS) == LUA_LOOP_BOUNDED) {
+#if LUA_LOOP_BINDING_HINTS
     bindings = (LuaLoopBindings){0};
     frame.bindings = &bindings;
+#endif
     frame.access = LUA_LOOP_GUARDED;
   }
 #endif

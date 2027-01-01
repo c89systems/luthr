@@ -3032,6 +3032,9 @@ static int finalize_callback_owner(lua_State *L) {
 
 static int deliver_chunks(lua_State *L) {
   char chunk[96] = {0};
+  unsigned immutable = 0;
+  lua_pushliteral(L, "warm native string cache");
+  lua_pop(L, 1);
   lua_pushvalue(L, 1);
   int callback = luaL_ref(L, LUA_REGISTRYINDEX);
   lua_newuserdatauv(L, 1, 1);
@@ -3042,8 +3045,17 @@ static int deliver_chunks(lua_State *L) {
     chunk[95] = i <= 256 ? 'a' : 'b';
     lua_rawgeti(L, LUA_REGISTRYINDEX, callback);
     lua_pushlstring(L, chunk, sizeof(chunk));
+    if (i <= 2 || i == 257 || i == 258) {
+      lua_lock(L);
+      if (L->strcache != NULL && L->strcache->native_string_epoch == G(L)->strcache_epoch &&
+          L->strcache->native_string == tsvalue(s2v(L->top.p - 1)) &&
+          !(L->strcache->native_string->extra & LSTR_RECYCLE))
+        immutable++;
+      lua_unlock(L);
+    }
     require(lua_pcall(L, 1, 0, 0) == LUA_OK);
   }
+  require((immutable != 0) == LUA_IMMUTABLE_NATIVE_STRING_HINT);
   luaL_unref(L, LUA_REGISTRYINDEX, callback);
   return 0;
 }
@@ -3070,6 +3082,37 @@ static void callback_owner(struct fixture *f, int generational) {
   require(__atomic_load_n(&f->finalized, __ATOMIC_RELAXED) == 1);
   require(lua_gc(f->main, LUA_GCCOLLECT) == 0);
   require(__atomic_load_n(&f->finalized, __ATOMIC_RELAXED) == 1);
+  finish(f);
+}
+
+static int rebind_finalizer(lua_State *L) {
+  require(luaL_getmetatable(L, task_userdata_metatable) == LUA_TTABLE);
+  lua_newuserdatauv(L, 1024, 0);
+  luaL_setmetatable(L, task_userdata_metatable);
+  lua_pushnil(L);
+  lua_setfield(L, 1, "__gc");
+  lua_newuserdatauv(L, 1024, 0);
+  luaL_setmetatable(L, task_userdata_metatable);
+  lua_pushcfunction(L, finalize);
+  lua_setfield(L, 1, "__gc");
+  lua_newuserdatauv(L, 1024, 0);
+  luaL_setmetatable(L, task_userdata_metatable);
+  return 0;
+}
+
+static void finalizer_rebinding(struct fixture *f, int generational) {
+  init(f, 1);
+  lua_gc(f->main, generational ? LUA_GCGEN : LUA_GCINC);
+  require(luaL_newmetatable(f->main, task_userdata_metatable));
+  lua_pushcfunction(f->main, finalize);
+  lua_setfield(f->main, -2, "__gc");
+  lua_pop(f->main, 1);
+  lua_pushcfunction(f->main, rebind_finalizer);
+  lua_setglobal(f->main, "rebind_finalizer");
+  submit(f, 0, "rebind_finalizer(); return 51", 0);
+  require(collect(f, 0) == 51);
+  require(lua_gc(f->main, LUA_GCCOLLECT) == 0);
+  require(f->finalized == 2);
   finish(f);
 }
 
@@ -6362,6 +6405,10 @@ int main(int argc, char **argv) {
     callback_owner(f, 0);
   else if (strcmp(argv[1], "callback_owner_generational") == 0)
     callback_owner(f, 1);
+  else if (strcmp(argv[1], "finalizer_rebinding_incremental") == 0)
+    finalizer_rebinding(f, 0);
+  else if (strcmp(argv[1], "finalizer_rebinding_generational") == 0)
+    finalizer_rebinding(f, 1);
   else if (strcmp(argv[1], "native_protected_capture_without_slot") == 0)
     native_operation_without_slot(
         f, protected_capture_without_slot,

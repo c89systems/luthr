@@ -133,7 +133,11 @@ static unsigned probe_recursive(lua_State *L, StkId base,
       probe->batched++;
     }
   }
-  if (frame->layout[0] && frame->layout[1])
+  if (!LUA_RECURSIVE_FIELD_HINTS) {
+    for (unsigned k = 0; k < LUA_RECURSIVE_HINTS; ++k)
+      require(frame->layout[k] == NULL && frame->index[k] == 0);
+  }
+  else if (frame->layout[0] && frame->layout[1])
     probe->cached++;
   if (root != frame->cursor)
     probe->nested_exit++;
@@ -551,7 +555,7 @@ static void check_recursive(lua_State *L, int denied) {
     require(recursion[0].batched > 0);
     require(recursion[0].contiguous > 0);
     require(recursion[0].batch_exit > 0);
-    require(recursion[1].cached > 0);
+    require((recursion[1].cached > 0) == LUA_RECURSIVE_FIELD_HINTS);
     require((recursion[1].seeded > 0) == LUA_RECURSIVE_FIELD_HINTS);
     require((recursion[1].site->fields != 0) == LUA_RECURSIVE_FIELD_HINTS);
     require(recursion[2].retained > 0);

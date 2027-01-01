@@ -92,8 +92,10 @@ static int recordmiss (LuaRecursiveFrame *frame, TValue *dst,
     index = luaH_recordindex(keys, tsvalue(frame->closure->p->k + k));
     if (index >= luaH_recordcount(keys))
       return !luaV_needsindex(luaH_privatevalue(L, table, dst, LUA_VABSTKEY));
-    frame->layout[k] = layout;
-    frame->index[k] = cast_byte(index);
+    if (LUA_RECURSIVE_FIELD_HINTS) {
+      frame->layout[k] = layout;
+      frame->index[k] = cast_byte(index);
+    }
     tag = luaH_recordtag(table->arraydata, index);
     luaH_recordlocalvalue(luaH_inlinerecordvalues(table) + index, tag, dst);
     return !luaV_needsindex(luaH_privatevalue(L, table, dst, tag));

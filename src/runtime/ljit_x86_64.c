@@ -2085,7 +2085,7 @@ CODEGEN int luaJ_emitcall (const Proto *p, unsigned char *code, size_t capacity)
         guardassert(&e, a);
         break;
       case OP_GETFIELD: {
-        int cached = recursive && c < LUA_RECURSIVE_HINTS;
+        int cached = LUA_RECURSIVE_FIELD_HINTS && recursive && c < LUA_RECURSIVE_HINTS;
         callfield(&e, a, b, c, cached ? NULL : p->k + c,
                   cached && registerfacts(p, cast_int(pc), b).table);
         break;
