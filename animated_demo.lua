@@ -74,7 +74,14 @@ local function arguments()
             reference_library=build .. "/tests/e2e/libupstream_lua_reference.so"}
         for name,path in pairs(defaults) do options[name] = absolute(options[name] or path) end
     end
-    options.reports = options.reports or options.build_dir .. "/benchmarks"
+    if not options.reports then
+        local build = absolute(options.build_dir)
+        local parent, name = build:match("^(.*)/([^/]+)$")
+        options.reports = build .. "/benchmarks"
+        if parent then
+            options.cms_report = parent .. "/cms-" .. name .. "/benchmarks/cms/summary.csv"
+        end
+    end
     for _,name in ipairs({"replay","reports","embed_report"}) do
         if options[name] then options[name] = absolute(options[name]) end
     end
@@ -179,7 +186,7 @@ local function main()
     if options.replay then
         record = Results.load(options.replay)
     elseif not (options.frame or options.recapture or options.capture_only) then
-        record = Results.latest(options.output)
+        record = Results.latest(options.output,options.luthr)
     end
     if options.frame then
         local canvas = options.frame == "intro" and Show.intro(Logo.render(Logo.sequence(),options.at),1)
@@ -193,7 +200,7 @@ local function main()
             io.stdout:flush()
         end)
     else
-        record = interactive(record,options,Reports.pages(options.reports,options.embed_report))
+        record = interactive(record,options,Reports.pages(options.reports,options.embed_report,options.cms_report))
     end
     return record and completion(record) or 0
 end

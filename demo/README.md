@@ -158,8 +158,9 @@ recording with all Lua lanes and all requested demo runtimes and CPU
 budgets. If none is available, it captures fresh results with the
 renderer idle. Use `--recapture` to capture again before playback.
 Recording and report paths are displayed relative to the repository.
-The default capture includes one CPU and up to three CPUs. Playback
-starts at the largest recorded CPU budget.
+The default capture includes one CPU and up to three CPUs within Luthr's
+effective scheduler capacity. Playback starts at the largest recorded CPU
+budget.
 
 The main view fits all 19 Lua workloads under both collector settings
 beside all 11 concurrency demos. Each Lua row shows the ratio of
@@ -169,13 +170,15 @@ for all five language bars. Longer means more work per second. The highest
 median throughput fills the track and shows the workload's unit, such as
 tasks/s or requests/s. The Go and Rust markers show whether Luthr had higher
 (↑), lower (↓), or equal (=) throughput on that workload and CPU budget.
+Rates use the recorded work count and duration, with rounding for display.
 Failed series have no bar. The raw recordings retain the other measurements.
 
 - Use **Left** and **Right** to select a recorded CPU budget.
 - Press **Space** to pause or **Q** to quit.
 - Press **Tab** to view any saved host pool, scheduler, native, PSLog,
   GC, scale, CMS, application and embedding reports under
-  `build/release/benchmarks/`. Saved reports include their source path
+  `build/release/benchmarks/`. CMS reports also appear from
+  `build/cms-release/benchmarks/`. Saved reports include their source path
   and file date. Use `--reports DIRECTORY` to browse another directory.
 
 To collect results without a terminal, or to replay a recording without

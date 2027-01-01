@@ -33,11 +33,7 @@ read_limit=$(( ${#expected} + ${#limit_ns} + 3 ))
 if [[ -v $slots_var || -v BENCH_SLOTS ]]; then
     slots=${!slots_var-${BENCH_SLOTS-}}
 else
-    slots=$("$luthr" -E -e '
-        local ready = coroutine.channel(0)
-        coroutine.spawn(function() ready:send(true) end)
-        ready:recv()
-        print(require("luthr.tasks").snapshot().slots)')
+    slots=$("$luthr" -E common/luthr/slots.lua)
 fi
 read -ra widths <<< "$slots"
 read -ra runtimes <<< "${!runtimes_var-${BENCH_RUNTIMES-luthr}}"

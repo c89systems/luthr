@@ -79,12 +79,14 @@ local function report_file(title,path,field,reference,higher)
             modified=os.date("!%Y-%m-%d %H:%M UTC",modified)}
 end
 
-function Reports.pages(root, embedding)
+function Reports.pages(root, embedding, cms)
     local reports,pages = {},{}
     if root then
         for _, format in ipairs(formats) do
             local title,relative,value,reference = table.unpack(format)
-            local report = report_file(title,root .. "/" .. relative,value,reference)
+            local report = relative == "cms/summary.csv" and cms and
+                report_file(title,cms,value,reference) or
+                report_file(title,root .. "/" .. relative,value,reference)
             if report then reports[#reports+1] = report end
         end
         if not embedding then

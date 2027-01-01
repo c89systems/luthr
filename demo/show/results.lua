@@ -22,8 +22,8 @@ local function complete(rows, count)
     return true
 end
 
-local function median(rows, key, conversion)
-    return Data.median(rows, function(row) return (conversion or Data.positive)(row[key]) end)
+local function median(rows, key)
+    return Data.median(rows, function(row) return Data.positive(row[key]) end)
 end
 
 local function load_lua(path)
@@ -59,14 +59,17 @@ local function load_lua(path)
     return result, count
 end
 
-local function measurement(rows, rates, tails, count)
+local function measurement(rows, unit, tails, count)
     local wall = median(rows, "work_ns")
     local cpu = Data.median(rows, function(row)
         local user, system = tonumber(row.user_s), tonumber(row.system_s)
         if user and system then return (user+system)*1e9 end
     end)
     local rss = median(rows, "peak_kib")
-    local throughput = median(rows, rates, tonumber)
+    local throughput = Data.median(rows, function(row)
+        local units, ns = Data.positive(row[unit]), Data.positive(row.work_ns)
+        if units and ns then return units*1e9/ns end
+    end)
     if not wall or not cpu or not rss or not throughput then return end
     local p99
     if complete(tails, count) then
@@ -90,9 +93,10 @@ local function load_demo(path, spec)
         elseif key == "work_ns" then rate = fields[i+1]
         end
     end
+    local unit = rate:gsub("_per_s$", "")
     local result = {}
     for _, width in ipairs(spec.widths) do
-        local demo = {inputs="", cpus="—", unit=rate:gsub("_per_s", "/s"),
+        local demo = {inputs="", cpus="—", unit=unit .. "/s",
                       runs={}, failed={}, samples=spec.samples}
         local first, identity, matches, groups, round = nil, nil, true, {}, {}
         for _, row in ipairs(rows) do
@@ -127,7 +131,7 @@ local function load_demo(path, spec)
             local group = groups[name] or {}
             local valid = matches and identity and complete(group, spec.samples)
             for _, row in ipairs(group) do valid = valid and row.status == "0" end
-            if valid then demo.runs[name] = measurement(group, rate, round[name] or {}, spec.samples) end
+            if valid then demo.runs[name] = measurement(group, unit, round[name] or {}, spec.samples) end
             if not demo.runs[name] then demo.failed[name] = true end
         end
         result[width] = demo
@@ -169,9 +173,11 @@ local function cpu_list()
     return cpus
 end
 
-local function default_slots(cpus)
-    if #cpus < 2 then return "1" end
-    return "1 " .. math.min(3,#cpus)
+local function default_slots(luthr)
+    local slots = math.tointeger(output({"env","-u","LD_PRELOAD","-u","LD_LIBRARY_PATH",
+        luthr,"-E","--max-threads","4",root .. "/demo/common/luthr/slots.lua"}))
+    assert(slots and slots >= 1 and slots <= 3,"invalid benchmark scheduler capacity")
+    return slots == 1 and "1" or "1 " .. slots
 end
 
 local function variables(name, fallback)
@@ -225,7 +231,7 @@ function Results.capture(args, progress)
     assert(#cpus > 0, "no CPUs available")
     local directory = args.output
     local env = {BENCH_RUNTIMES=os.getenv("BENCH_RUNTIMES") or default_runtimes,
-        BENCH_SLOTS=os.getenv("BENCH_SLOTS") or default_slots(cpus),
+        BENCH_SLOTS=os.getenv("BENCH_SLOTS") or default_slots(args.luthr),
         BENCH_SAMPLES=os.getenv("BENCH_SAMPLES") or tostring(args.samples)}
     local supported, specs, uses_dotnet = {}, {}, false
     for _, runtime in ipairs(Results.languages) do supported[runtime] = true end
@@ -306,14 +312,15 @@ local function covers(record, required)
     return true
 end
 
-function Results.latest(directory)
+function Results.latest(directory,luthr)
     local found = Data.output(Data.command({"find",directory,"-mindepth","2","-maxdepth","2",
         "-name","recording.json","-type","f","-printf","%h\\0"}) .. " 2>/dev/null") or ""
     local candidates = {}
     for path in found:gmatch("[^%z]+") do candidates[#candidates+1] = path end
+    if #candidates == 0 then return end
     table.sort(candidates, function(a,b) return a>b end)
     local required = {}
-    local slots = os.getenv("BENCH_SLOTS") or default_slots(cpu_list())
+    local slots = os.getenv("BENCH_SLOTS") or default_slots(luthr)
     for _, name in ipairs(Results.demos) do
         required[name] = {widths=demo_widths(name,slots), runtimes=demo_runtimes(name)}
     end

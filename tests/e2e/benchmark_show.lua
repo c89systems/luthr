@@ -1,0 +1,80 @@
+local root, luthr, build = table.unpack(arg)
+local Data = dofile(root .. "/demo/show/data.lua")
+local Results = assert(loadfile(root .. "/demo/show/results.lua"))(Data,root)
+local Show = assert(loadfile(root .. "/demo/show/ansi.lua"))(Data,Results)
+local Reports = assert(loadfile(root .. "/demo/show/reports.lua"))(Data,Show,root)
+local work = assert(Data.output(Data.command({"mktemp","-d",build .. "/show-data-XXXXXX"})))
+
+local function mkdir(path)
+    assert(os.execute(Data.command({"mkdir","-p",path})))
+end
+
+local function recording(directory,widths)
+    mkdir(directory .. "/demo")
+    mkdir(directory .. "/lua")
+    local demos = {}
+    for _,name in ipairs(Results.demos) do
+        demos[name] = {widths=widths,samples=1,runtimes=Results.languages,path="demo",status=0}
+    end
+    Data.write(directory .. "/recording.json",Data.encode({version=1,demos=demos,lua_status=0}))
+    Data.write(directory .. "/lua/metadata.json",'{"samples":1}')
+    local lua = {"workload,collector,runtime,sample,repetitions,checksum,wall_ns,cpu_ns"}
+    for _,name in ipairs(Results.workloads) do
+        for _,collector in ipairs(Results.collectors) do
+            for _,runtime in ipairs({"luthr","upstream"}) do
+                lua[#lua+1] = table.concat({name,collector,runtime,1,1,42,1000,1000},",")
+            end
+        end
+    end
+    Data.write(directory .. "/lua/samples.csv",table.concat(lua,"\n") .. "\n")
+    local rows = {"runtime\tworkers\tprobes\trounds\tslots\tcpus\tsample\tstatus\tsum\twork_ns\tprobes_per_s\tprocess_s\tuser_s\tsystem_s\tpeak_kib"}
+    local durations = {1001000000,1009000000,200000000000,250000000000,500000000000}
+    for _,width in ipairs(widths) do
+        for i,runtime in ipairs(Results.languages) do
+            rows[#rows+1] = table.concat({runtime,4,100,100,width,width == 1 and "0" or "0,1",1,0,
+                42,durations[i],100000000000//durations[i],.2,.1,.1,1000},"\t")
+        end
+    end
+    Data.write(directory .. "/demo/samples.tsv",table.concat(rows,"\n") .. "\n")
+end
+
+local function reduced_capacity(threads)
+    -- Run the real scheduler with a smaller ceiling while keeping its affinity.
+    local launcher = work .. "/luthr-" .. threads
+    Data.write(launcher,"#!/bin/sh\nexec " ..
+        Data.command({luthr,"-E","--max-threads",threads,root .. "/demo/common/luthr/slots.lua"}) .. "\n")
+    assert(os.execute(Data.command({"chmod","+x",launcher})))
+    return launcher
+end
+
+local function check()
+    local older,newer = work .. "/recordings/01",work .. "/recordings/02"
+    recording(older,{1,2})
+    recording(newer,{1})
+    local record = assert(Results.latest(work .. "/recordings",reduced_capacity(2)))
+    assert(record.directory == newer)
+    local launcher = reduced_capacity(3)
+    if tonumber(Data.output(Data.quote(launcher))) == 2 then
+        assert(Results.latest(work .. "/recordings",launcher).directory == older)
+    end
+    local runs = record.demos.fairness[1].runs
+    assert(math.floor(runs.luthr.throughput) == math.floor(runs.go.throughput))
+    assert(runs.luthr.throughput > runs.go.throughput)
+    assert(runs.rust.throughput == .5)
+    assert(Show.value(runs.rust.throughput,"/s",1) == "0.5")
+
+    local default = work .. "/release/benchmarks"
+    local cms = work .. "/cms-release/benchmarks/cms"
+    mkdir(default)
+    mkdir(cms)
+    local summary = cms .. "/summary.csv"
+    Data.write(summary,"workload,execution_wall_ns\nchurn,1234\n")
+    local pages = Reports.pages(default,nil,summary)
+    assert(#pages == 1 and pages[1].report.rows[1].actual == 1234)
+    assert(pages[1].report.path == Data.relative(summary,root))
+    assert(#Reports.pages(default) == 0)
+end
+
+local ok, failure = pcall(check)
+assert(os.execute(Data.command({"rm","-r","--",work})))
+assert(ok,failure)

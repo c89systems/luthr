@@ -251,6 +251,7 @@ function Show.value(value,unit,divisor)
     if unit == "/s" then
         if value >= 1e6 then return ("%.2fM"):format(value/1e6) end
         if value >= 1000 then return ("%.2fk"):format(value/1000) end
+        if value > 0 and value < 1 then return ("%.3g"):format(value) end
         return ("%.0f"):format(value)
     end
     return (value >= 100 and "%.1f" or value >= 1 and "%.2f" or "%.3f"):format(value)

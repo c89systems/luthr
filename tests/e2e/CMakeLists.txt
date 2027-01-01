@@ -532,6 +532,10 @@ foreach(case IN ITEMS "big;2;1;3" "big;17;65;611065" "big;101;1;5151"
     "${demo_dir}/common/luthr/messages.lua" ${workload} ${actors} 1 ${steps})
 endforeach()
 if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CROSSCOMPILING_EMULATOR)
+  add_test(NAME benchmark_show_data COMMAND "${CMAKE_COMMAND}" -E env --unset=BENCH_SLOTS
+    "$<TARGET_FILE:${cli_test_target}>" -E "${CMAKE_CURRENT_SOURCE_DIR}/benchmark_show.lua"
+    "${PROJECT_SOURCE_DIR}" "$<TARGET_FILE:${cli_test_target}>" "${CMAKE_CURRENT_BINARY_DIR}")
+  set_tests_properties(benchmark_show_data PROPERTIES LABELS "benchmark;demo_benchmark;smoke" TIMEOUT 15)
   if(Python3_VERSION VERSION_GREATER_EQUAL 3.11)
     add_test(NAME skynet_python3
       COMMAND "${Python3_EXECUTABLE}" -E -s -B "${skynet_dir}/python3/test_skynet.py")
