@@ -32,7 +32,9 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("binaries", nargs="+", type=binary_argument)
     args = parser.parse_args()
-    tasks, pairs, samples = 8, 3, 3
+    tasks, samples = 8, 3
+    candidates = len(args.binaries)
+    pairs = max(4, 2 * candidates)
     capacity = json.loads(subprocess.check_output([args.binaries[0][1], "--capacity"]))
     widths = sorted({1, min(3, capacity["scheduler_slots"])})
     args.output.mkdir(parents=True, exist_ok=True)
@@ -48,8 +50,11 @@ def main():
             groups = {limit: {"cold": [], "warm": []} for limit, _ in args.binaries}
             checksum = None
             for pair in range(pairs):
-                offset = pair % len(args.binaries)
-                for limit, binary in args.binaries[offset:] + args.binaries[:offset]:
+                offset = pair % candidates
+                order = args.binaries[offset:] + args.binaries[:offset]
+                if (pair // candidates) % 2:
+                    order.reverse()
+                for limit, binary in order:
                     result = subprocess.check_output([
                         binary, HERE / script, workload, collector, str(width), "0",
                         str(tasks), str(iterations), str(samples), "0", "0",
