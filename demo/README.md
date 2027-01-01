@@ -142,6 +142,53 @@ or probe measurements. Dividing a batch percentile by its work count does
 not give a request percentile. Process CPU and peak RSS in `samples.tsv`
 include startup, warmup, measurement and output.
 
+## Full-screen ANSI benchmark show
+
+```sh
+make benchmark-show BENCH_SLOTS='1 3'
+```
+
+Use a truecolor terminal with UTF-8 and at least **200 columns by 50
+rows**. A larger terminal centers the viewport. The intro uses the moves
+from [the cube solve](../logos/solve.js) and rasterizes the original logo
+lettering into terminal half blocks. The show then runs the existing
+Lua and demo benchmarks serially and animates the recorded results.
+The benchmark processes run with the renderer idle.
+
+The main view fits all 19 Lua workloads under both collector settings
+beside all 11 concurrency demos. Each Lua row shows the ratio of
+upstream and Luthr medians, with parity in the middle and faster Luthr
+runs extending to the right. Each language row compares the same work
+and CPU mask, with bars drawn relative to the best measured value in
+that row. The displayed values are the medians of complete runs. Failed
+series have no bar. CPU and RSS include setup and warmup. Round p99 is
+the median of per-run p99 values and requires at least 100 rounds per run.
+
+- Use **Left** and **Right** to select a recorded CPU budget.
+- Press **M** to switch metrics, **Space** to pause, or **Q** to quit.
+- Press **Tab** to view any saved host pool, scheduler, native, PSLog,
+  GC, scale, CMS, application and embedding reports. Saved reports are
+  displayed separately with their source path and file date.
+
+To collect results without a terminal, or to replay a recording without
+running benchmarks again, use the commands below. The capture prints its
+directory under `build/release/benchmarks/show/`. Keep its
+`recording.json`, raw samples, and runner logs together.
+
+```sh
+make benchmark-show-capture BENCH_SLOTS='1 3' BENCH_SAMPLES=3
+python3 -B demo/show/show.py --replay path/to/recording \
+    --reports build/release/benchmarks
+```
+
+The show defaults to Luthr, Go, Rust, .NET and Python. Set
+`BENCH_RUNTIMES` to select installed runtimes and use the same per-workload
+overrides as `benchmark-suite`. Set `BENCH_SHOW_LUA_DIVISOR` for a shorter
+Lua run where a workload supports reduced work. The view shows the
+divisor and each demo's measured inputs. Playback needs Python 3.11 or
+later and can use `--no-intro` or `--frame dashboard` for a single ANSI
+frame.
+
 ## Interactive demo
 
 [Stack Six](stack_six/README.md) runs four concurrent matches with live scheduler statistics.

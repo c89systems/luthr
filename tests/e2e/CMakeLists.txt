@@ -635,6 +635,23 @@ add_custom_target(benchmark_lua
   DEPENDS benchmark_upstream benchmark_luthr compat_fixture
   VERBATIM USES_TERMINAL)
 
+if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CROSSCOMPILING_EMULATOR
+   AND Python3_VERSION VERSION_GREATER_EQUAL 3.11)
+  set(show_arguments --cmake "${CMAKE_COMMAND}" --build-dir "${PROJECT_BINARY_DIR}"
+    --target "${LUTHR_TARGET}" --config "${CMAKE_BUILD_TYPE}"
+    --luthr "$<TARGET_FILE:luthr>" --library "$<TARGET_FILE:luthr_shared>"
+    --clock "$<TARGET_FILE:compat_fixture>"
+    --lua "$<TARGET_FILE:benchmark_luthr>" --upstream "$<TARGET_FILE:benchmark_upstream>"
+    --reference-library "$<TARGET_FILE:upstream_lua_reference>")
+  set(show_command "${Python3_EXECUTABLE}" -B "${demo_dir}/show/show.py" ${show_arguments})
+  add_custom_target(benchmark_show COMMAND ${show_command} --reports "${PROJECT_BINARY_DIR}/benchmarks"
+    DEPENDS luthr benchmark_upstream benchmark_luthr compat_fixture
+    VERBATIM USES_TERMINAL)
+  add_custom_target(benchmark_show_capture COMMAND ${show_command} --capture-only
+    DEPENDS luthr benchmark_upstream benchmark_luthr compat_fixture
+    VERBATIM USES_TERMINAL)
+endif()
+
 option(LUTHR_PERFORMANCE_GATE "Check upstream wall time and app scaling with CTest" OFF)
 if(LUTHR_PERFORMANCE_GATE)
   add_test(NAME lua_performance_basic COMMAND "${CMAKE_COMMAND}" ${benchmark_arguments}

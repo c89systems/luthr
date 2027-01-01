@@ -8,7 +8,7 @@ INSTALL_TARGET := $(if $(filter undefined,$(origin TARGET)),auto,$(TARGET))
 INSTALL_MAKE := $(MAKE)
 TARGET ?= $(DEFAULT_TARGET)
 DEMO_BENCHMARKS := benchmark-embed benchmark-skynet benchmark-big benchmark-thread-ring benchmark-ping-pong benchmark-bounded-buffer benchmark-snapshot benchmark-mandelbrot \
-	benchmark-policy-engine benchmark-fairness benchmark-wakeup-storm benchmark-allocation-churn benchmark-suite
+	benchmark-policy-engine benchmark-fairness benchmark-wakeup-storm benchmark-allocation-churn benchmark-suite benchmark-show benchmark-show-capture
 CONFIG ?= $(if $(filter test install package benchmark benchmark-parallel benchmark-scheduler benchmark-native benchmark-pslog benchmark-gc benchmark-cms benchmark-scale $(DEMO_BENCHMARKS),$(MAKECMDGOALS)),release,debug)
 CANDIDATE_VERSION ?=
 JOBS ?= 1
@@ -87,6 +87,8 @@ help:
 	  'make benchmark-wakeup-storm: bursts of worker wakeups (native Linux)' \
 	  'make benchmark-allocation-churn: short-lived binary trees (native Linux)' \
 	  'make benchmark-suite: run all eleven demos serially (native Linux)' \
+	  'make benchmark-show: capture the Lua and language suites and play them in a 200x50 ANSI dashboard' \
+	  'make benchmark-show-capture: save the same measurements for offline playback' \
 	  '  BENCH_RUNTIMES="luthr go dotnet rust python3" BENCH_SLOTS="1 2" BENCH_SAMPLES=3' \
 	  'Set TEST_RUNNER for local cross-target tests and PERFORMANCE_GATE=ON to enable timing gates.' \
 	  'LUTHR_BENCH_GC=stopped disables automatic collection during native benchmark execution.' \

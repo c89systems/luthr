@@ -64,7 +64,7 @@ if(basic)
 endif()
 set(batches 1)
 set(batch_samples "${samples}")
-if(performance_gate)
+if(performance_gate OR paired)
   # Run a matched pair per sample, alternating who goes first. A gate must
   # compare both runtimes under similar load and CPU frequency.
   set(batches "${samples}")
