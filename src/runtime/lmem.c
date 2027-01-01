@@ -1199,11 +1199,15 @@ static LuaAllocPage *installpage (lua_State *L, LuaAllocPage *page,
   LuaAllocationCache *cache = luaM_localcache(L);
   /* Participation keeps the cache lease stable during initialization. */
   preparepage(page, blockbytes, pool, bytes, NULL);
-  if (!luaMP_threadpool(pool)) luaMP_initpage(L, page);
+  if (!luaMP_threadpool(pool) || pool == LUA_ALLOC_THREAD_RECORD_POOL)
+    luaMP_initpage(L, page);
+  /* A standalone record can wait for its separate value stack while
+  ** another coroutine publishes a later record. Initialize every header
+  ** before enrollment so sweeping can find published records past gaps. */
+  if (pool == LUA_ALLOC_THREAD_RECORD_POOL) page->thread_slots = page->capacity;
   luaX_checksync(pthread_mutex_lock(poolmutex(g, pool)));
   linkpage(g, page);
-  /* The allocator initializes thread slots on demand. Enroll the slab
-  ** here so a bounded constructor only has to publish its slot. */
+  /* Enroll thread slabs here so a constructor just publishes its slot. */
   if (luaMP_threadpool(pool)) {
     tracksweep(g, page);
     luaMP_young(page, g->sweep_plan.epoch + 1);

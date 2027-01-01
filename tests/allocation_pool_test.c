@@ -8,6 +8,7 @@
 #include <lscheduler.h>
 #include <pthread.h>
 #include <sched.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -229,6 +230,27 @@ static void batch(int capped, int collect_during_init) {
   require(initialized != 0);
   fprintf(stderr, "cold-pool metadata admissions: %u\n", total);
   require(capped || collect_during_init || total == 0);
+}
+
+static void unfinished_thread_record(void) {
+  struct allocator allocator = {0};
+  lua_State *L = lua_newstate(allocate, &allocator, 0);
+  require(L != NULL);
+  lua_lock(L);
+  /* Model a constructor waiting for its separate value stack while
+   * another constructor finishes a record on the same slab. */
+  LX *reserved = luaM_newobject(L, LUA_TTHREAD, sizeof(LX));
+  LuaAllocPage *page = luaMP_page((LuaAllocBlock *)reserved - 1);
+  lua_State *thread = luaE_newthread(L, 0, 0);
+  LX *published = (LX *)((char *)thread - offsetof(LX, l));
+  require(page != NULL && page->pool == LUA_ALLOC_THREAD_RECORD_POOL);
+  require(luaMP_page((LuaAllocBlock *)published - 1) == page);
+  luaM_freemem(L, reserved, sizeof(LX));
+  lua_unlock(L);
+  lua_pop(L, 1);
+  lua_gc(L, LUA_GCCOLLECT);
+  lua_close(L);
+  require(allocator.live == 0);
 }
 
 static void control_lifetime(void) {
@@ -660,6 +682,10 @@ int main(int argc, char **argv) {
   }
   if (strcmp(argv[1], "control_lifetime") == 0) {
     control_lifetime();
+    return 0;
+  }
+  if (strcmp(argv[1], "unfinished_thread_record") == 0) {
+    unfinished_thread_record();
     return 0;
   }
   if (strcmp(argv[1], "batch") == 0 || strcmp(argv[1], "cap") == 0 ||

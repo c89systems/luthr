@@ -53,7 +53,7 @@ struct LuaAllocPage {
   lu_byte task_listed;  /* userdata tracked by the nursery's object list */
   lu_byte task_dirty;
   unsigned virgin;  /* next slot outside the recycled free list */
-  unsigned thread_slots;  /* release-published prefix in a coroutine slab */
+  unsigned thread_slots;  /* initialized header prefix in a coroutine slab */
   unsigned capacity;  /* number of allocation slots */
   unsigned slot_end;  /* slot metadata follows the allocation slots */
   unsigned task_stamps;  /* inherited stamp or biased offset to leaf marks */

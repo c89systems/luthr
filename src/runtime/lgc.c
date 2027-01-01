@@ -314,8 +314,8 @@ void luaC_publishthread (lua_State *L, LX *storage) {
     unsigned slot = luaMP_slotindex(page, block);
     lua_assert(luaMP_threadpool(page->pool));
     publishslot(L, block, page);
-    /* Each allocator owner initializes the virgin prefix in order. A
-    ** concurrent sweep can read a published header even after reuse. */
+    /* Standalone slabs already expose all their headers. Inline stacks
+    ** initialize the virgin prefix in order without suspending. */
     if (slot == __atomic_load_n(&page->thread_slots, __ATOMIC_RELAXED))
       __atomic_store_n(&page->thread_slots, slot + 1, __ATOMIC_RELEASE);
   }
