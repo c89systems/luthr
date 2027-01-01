@@ -177,7 +177,7 @@ directory under `build/release/benchmarks/show/`. Keep its
 
 ```sh
 make benchmark-show-capture BENCH_SLOTS='1 3' BENCH_SAMPLES=3
-python3 -B demo/show/show.py --replay path/to/recording \
+build/release/luthr -E demo/show/show.lua --replay path/to/recording \
     --reports build/release/benchmarks
 ```
 
@@ -185,9 +185,10 @@ The show defaults to Luthr, Go, Rust, .NET and Python. Set
 `BENCH_RUNTIMES` to select installed runtimes and use the same per-workload
 overrides as `benchmark-suite`. Set `BENCH_SHOW_LUA_DIVISOR` for a shorter
 Lua run where a workload supports reduced work. The view shows the
-divisor and each demo's measured inputs. Playback needs Python 3.11 or
-later and can use `--no-intro` or `--frame dashboard` for a single ANSI
-frame.
+divisor and each demo's measured inputs. Luthr runs both capture and
+playback on native Linux. Use `--no-intro` to skip the cube or
+`--frame dashboard` for a single ANSI frame. The Python comparison still
+uses Python 3.11 or later when selected.
 
 ## Interactive demo
 
