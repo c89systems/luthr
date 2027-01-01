@@ -14,6 +14,9 @@ make benchmark-big BIG_ACTORS=1000 BIG_ROUNDS=10000 \
 Use the [shared runner settings](../README.md) for all comparisons.
 `BIG_ACTORS` ranges from 2 to 1,000,000. `BIG_ROUNDS` ranges from 1 to
 50,000,000 per actor. The product cannot exceed 100 million requests.
+Comparisons that include Luthr also require every derived mailbox capacity
+to be at most 32,766. The runner reports any oversized mailbox before
+launching the comparison.
 Each request and reply count as two messages together.
 
 | Actors | Rounds per actor | Messages |

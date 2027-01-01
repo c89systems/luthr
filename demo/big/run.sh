@@ -15,4 +15,7 @@ configure_workload() {
     result_label=ticket_sum
     warmup='warmup_actors=10 warmup_rounds=1000'
 }
+validate_luthr_workload() {
+    "$luthr" -E big/luthr/check.lua "$size" "$steps"
+}
 source "$(dirname "$0")/../common/run.sh"

@@ -1,5 +1,6 @@
 local spawn, clock = ...
 local channel = coroutine.channel
+local max_capacity = 32766
 
 local function route(state, id, n)
     state = state * 48271 % 2147483647
@@ -39,9 +40,10 @@ local function actor(id, n, rounds, boxes, control, expected)
     control:send(sum)
 end
 
-return function(n, rounds)
+return function(n, rounds, check_only)
     assert(n >= 2 and rounds >= 1)
-    local incoming, boxes, control = {}, {}, channel(0)
+    if check_only and n <= max_capacity then return end
+    local incoming = {}
     for id = 1, n do incoming[id] = 0 end
     for id = 1, n do
         local state, peer = id
@@ -50,6 +52,19 @@ return function(n, rounds)
             incoming[peer] = incoming[peer] + 1
         end
     end
+    if n > max_capacity then
+        for id = 1, n do
+            local capacity = math.min(n, incoming[id] + 1)
+            if capacity > max_capacity then
+                local reason = ("actor %d needs mailbox capacity %d, but Luthr allows %d")
+                    :format(id, capacity, max_capacity)
+                if check_only then return reason end
+                error(reason, 0)
+            end
+        end
+    end
+    if check_only then return end
+    local boxes, control = {}, channel(0)
     for id = 1, n do boxes[id] = channel(math.min(n, incoming[id] + 1)) end
     for id = 1, n do spawn(actor, id, n, rounds, boxes, control, incoming[id]) end
     for _ = 1, n do control:recv() end

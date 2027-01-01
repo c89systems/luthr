@@ -114,6 +114,12 @@ class Runner(unittest.TestCase):
         self.assertEqual(result.returncode, code, result.stdout + result.stderr)
         return result
 
+    def test_big_rejects_an_oversized_mailbox_before_comparison(self):
+        result = self.invoke("big/run.sh", LUTHR, code=2, BIG_ACTORS="48272", BIG_ROUNDS="1",
+                             BIG_RUNTIMES="python3 luthr")
+        self.assertIn("actor 1 needs mailbox capacity 44488", result.stderr)
+        self.assertFalse((self.root / "results").exists())
+
     def test_suite(self):
         self.invoke("common/suite.sh", LUTHR, BENCH_RUNTIMES="luthr python3",
                     SKYNET_LEAVES="100", BIG_ACTORS="17", BIG_ROUNDS="65",

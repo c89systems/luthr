@@ -63,6 +63,10 @@ for runtime in "${runtimes[@]}"; do
     seen[$runtime]=1
 done
 
+if [[ -v seen[luthr] ]] && declare -F validate_luthr_workload >/dev/null; then
+    validate_luthr_workload
+fi
+
 mkdir -p "$out"
 run=$(mktemp -d "$out/$(date -u +%Y%m%dT%H%M%SZ)-XXXXXX")
 echo "$title results: $run"
