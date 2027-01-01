@@ -180,7 +180,9 @@ Failed series have no bar. The raw recordings retain the other measurements.
   GC, scale, CMS, application and embedding reports under
   `build/release/benchmarks/`. CMS reports also appear from
   `build/cms-release/benchmarks/`. Saved reports include their source path
-  and file date. Use `--reports DIRECTORY` to browse another directory.
+  and file date. Long workload conditions wrap within the report. Embedding
+  comparisons match the Lua reference by case. Use `--reports DIRECTORY`
+  to browse another directory.
 
 To collect results without a terminal, or to replay a recording without
 running benchmarks again, use the commands below. The capture prints its

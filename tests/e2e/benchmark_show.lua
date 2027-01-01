@@ -85,6 +85,42 @@ local function check()
     assert(pages[1].report.path == Data.relative(summary,root))
     assert(#Reports.pages(default) == 0)
 
+    local conditions = work .. "/conditions"
+    mkdir(conditions .. "/scheduler")
+    local scheduler = {
+        "runtime,workload,collector,slots_requested,native_requested,tasks,iterations,delay_us,wall_ns,upstream_wall_ns"
+    }
+    for delay=0,100000,5000 do
+        scheduler[#scheduler+1] = ("luthr,independent_tables,generational,12,2,512,20000000,%d,1000,2000"):format(delay)
+    end
+    Data.write(conditions .. "/scheduler/summary.csv",table.concat(scheduler,"\n") .. "\n")
+    local found = {}
+    pages = Reports.pages(conditions)
+    assert(#pages > 1)
+    for _, page in ipairs(pages) do
+        local frame = table.concat(Reports.view(page,Show.reveal_time).chars)
+        for delay in frame:gmatch("delay us (%d+)") do
+            assert(not found[delay])
+            found[delay] = true
+        end
+    end
+    for delay=0,100000,5000 do assert(found[tostring(delay)]) end
+
+    local embedding = work .. "/summary.tsv"
+    local cases = {"case\truntime\toperation\tmode\treaders\troutes\tvaried\tupdates\tmetered\tcollector\trequests_s"}
+    for _, test in ipairs({{24,100,150},{45,200,250}}) do
+        local id, upstream, measured = table.unpack(test)
+        local values = "\tlookup\treuse\t1\t16384\t1\t0\t0\tgenerational\t"
+        cases[#cases+1] = id .. "\tupstream" .. values .. upstream
+        cases[#cases+1] = id .. "\tluthr" .. values .. measured
+    end
+    Data.write(embedding,table.concat(cases,"\n") .. "\n")
+    pages = Reports.pages(nil,embedding)
+    local rows = pages[1].report.rows
+    assert(#rows == 2 and rows[1].baseline == 100 and rows[2].baseline == 200)
+    local embedded = table.concat(Reports.view(pages[1],Show.reveal_time).chars)
+    assert(embedded:find("case 24",1,true) and embedded:find("case 45",1,true))
+
     if Data.output("command -v script") then
         local parallel = default .. "/parallel"
         mkdir(parallel)
