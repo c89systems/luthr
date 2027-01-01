@@ -642,8 +642,8 @@ if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CROSSCOMPILING_EMULATOR
     --clock "$<TARGET_FILE:compat_fixture>"
     --lua "$<TARGET_FILE:benchmark_luthr>" --upstream "$<TARGET_FILE:benchmark_upstream>"
     --reference-library "$<TARGET_FILE:upstream_lua_reference>")
-  set(show_command "$<TARGET_FILE:luthr>" -E "${demo_dir}/show/show.lua" ${show_arguments})
-  add_custom_target(benchmark_show COMMAND ${show_command} --reports "${PROJECT_BINARY_DIR}/benchmarks"
+  set(show_command "$<TARGET_FILE:luthr>" -E "${PROJECT_SOURCE_DIR}/animated_demo.lua" ${show_arguments})
+  add_custom_target(benchmark_show COMMAND ${show_command}
     DEPENDS luthr benchmark_upstream benchmark_luthr compat_fixture
     VERBATIM USES_TERMINAL)
   add_custom_target(benchmark_show_capture COMMAND ${show_command} --capture-only

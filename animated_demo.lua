@@ -1,20 +1,22 @@
+#!/usr/bin/env luthr
 -- Run with Luthr. The benchmark runners are idle during ANSI playback.
 local source = arg[0]:match("^(.*[/])") or "./"
-local Data = dofile(source .. "data.lua")
+local modules = source .. "demo/show/"
+local Data = dofile(modules .. "data.lua")
 local function absolute(path)
     return assert(Data.output(Data.command({"realpath","-m","--",path})), "cannot resolve " .. path)
 end
-local root = absolute(source .. "../..")
-local Results = assert(loadfile(source .. "results.lua"))(Data,root)
-local Show = assert(loadfile(source .. "ansi.lua"))(Data,Results)
-local Logo = assert(loadfile(source .. "logo.lua"))(Data,root)
-local Reports = assert(loadfile(source .. "reports.lua"))(Data,Show)
+local root = absolute(source)
+local Results = assert(loadfile(modules .. "results.lua"))(Data,root)
+local Show = assert(loadfile(modules .. "ansi.lua"))(Data,Results)
+local Logo = assert(loadfile(modules .. "logo.lua"))(Data,root)
+local Reports = assert(loadfile(modules .. "reports.lua"))(Data,Show)
 
 local usage = [[
 Luthr benchmark show (200×50 truecolor terminal)
-Usage: luthr demo/show/show.lua [--replay RECORDING | --capture-only] [options]
+Usage: luthr animated_demo.lua [--replay RECORDING | --capture-only] [options]
 
-  --reports DIRECTORY      Browse additional saved benchmark reports with Tab
+  --reports DIRECTORY      Saved reports to browse with Tab (default: benchmarks under the build directory)
   --embed-report FILE      Select an embedding summary.tsv
   --no-intro               Start at the dashboard
   --frame dashboard|intro Write one 200×50 ANSI frame; dashboard requires --replay
@@ -69,6 +71,7 @@ local function arguments()
             reference_library=build .. "/tests/e2e/libupstream_lua_reference.so"}
         for name,path in pairs(defaults) do options[name] = absolute(options[name] or path) end
     end
+    options.reports = options.reports or options.build_dir .. "/benchmarks"
     for _,name in ipairs({"replay","reports","embed_report"}) do
         if options[name] then options[name] = absolute(options[name]) end
     end
@@ -195,7 +198,7 @@ local ok,result = pcall(main)
 if not ok then
     local message = tostring(result)
     if message:find("interrupted!",1,true) then os.exit(130,true) end
-    io.stderr:write("benchmark-show: ",message,"\n")
+    io.stderr:write("animated_demo: ",message,"\n")
     os.exit(2,true)
 end
 os.exit(result,true)

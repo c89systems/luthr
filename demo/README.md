@@ -144,8 +144,10 @@ include startup, warmup, measurement and output.
 
 ## Full-screen ANSI benchmark show
 
+From the repository root after building Release, run:
+
 ```sh
-make benchmark-show BENCH_SLOTS='1 3'
+build/release/luthr animated_demo.lua
 ```
 
 Use a truecolor terminal with UTF-8 and at least **200 columns by 50
@@ -167,8 +169,9 @@ the median of per-run p99 values and requires at least 100 rounds per run.
 - Use **Left** and **Right** to select a recorded CPU budget.
 - Press **M** to switch metrics, **Space** to pause, or **Q** to quit.
 - Press **Tab** to view any saved host pool, scheduler, native, PSLog,
-  GC, scale, CMS, application and embedding reports. Saved reports are
-  displayed separately with their source path and file date.
+  GC, scale, CMS, application and embedding reports under
+  `build/release/benchmarks/`. Saved reports include their source path
+  and file date. Use `--reports DIRECTORY` to browse another directory.
 
 To collect results without a terminal, or to replay a recording without
 running benchmarks again, use the commands below. The capture prints its
@@ -177,8 +180,7 @@ directory under `build/release/benchmarks/show/`. Keep its
 
 ```sh
 make benchmark-show-capture BENCH_SLOTS='1 3' BENCH_SAMPLES=3
-build/release/luthr -E demo/show/show.lua --replay path/to/recording \
-    --reports build/release/benchmarks
+build/release/luthr animated_demo.lua --replay path/to/recording
 ```
 
 The show defaults to Luthr, Go, Rust, .NET and Python. Set
