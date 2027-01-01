@@ -7,6 +7,7 @@
 #include "lapi.h"
 #include "laccess.h"
 #include "lcallback.h"
+#include "ldebug.h"
 #include "ldo.h"
 #include "lgc.h"
 #include "lstate.h"
@@ -102,6 +103,16 @@ struct Invocation {
   void *context;
 };
 
+static int callbackpoll (struct Invocation *call) {
+  LuaCallbackSlot *slot = call->slot;
+  if (l_unlikely(slot->temporary))
+    return __atomic_add_fetch(&call->callback->overflow_gc_calls, 1,
+                             __ATOMIC_RELAXED) % LUA_NATIVE_WORK_SLICE == 0;
+  if (++slot->gc_calls != LUA_NATIVE_WORK_SLICE) return 0;
+  slot->gc_calls = 0;
+  return 1;
+}
+
 static int invoke (lua_State *L) {
   struct Invocation *call = cast(struct Invocation *, lua_touserdata(L, 1));
   lua_pushvalue(L, 2);
@@ -127,8 +138,7 @@ static void protectedinvoke (lua_State *L, void *context) {
     /* A provider can create and discard private objects without ever
     ** executing a Lua instruction or accumulating shared allocation debt.
     ** Give active collection the same bounded work as a bytecode poll. */
-    if (l_unlikely(++call->slot->gc_calls == LUA_NATIVE_WORK_SLICE)) {
-      call->slot->gc_calls = 0;
+    if (l_unlikely(callbackpoll(call))) {
       if (luaC_tracing(L)) luaC_polltrace(L);
       else if (luaC_sweeping(L)) luaC_pollsweep(L);
     }
@@ -363,7 +373,6 @@ static __attribute__((noinline, cold)) void discardstack (LuaCallbackEntry *entr
   __atomic_store_n(&L->callback_owner, NULL, __ATOMIC_RELAXED);
   /* The builder supplies an already rooted placeholder for an empty slot. */
   slot->thread = entry->callback->builder;
-  slot->gc_calls = 0;
   if (temporary) luaM_free(L, slot);
   lua_unlock(L);
   __atomic_fetch_sub(&L->operation_roots, 1, __ATOMIC_RELEASE);
@@ -448,11 +457,11 @@ int luaCB_invoke (LuaCallbackEntry *entry, LuaExecution *execution,
   L->top.p = restorestack(L, top);
   if (root != NULL) luaTK_endcallback(L, root, status);
   L->callback_active--;
-  /* The owner-local allocation lease may carry pages outside the backing
-  ** estimate. Drop those stacks, as well as unusually large value stacks
-  ** or call-frame lists. The VM's ordinary weak caches stay bounded. */
+  /* Exposing the coroutine can attach arbitrary Lua state to its identity.
+  ** Owner-local allocation leases can also outgrow the backing estimate. */
   if (l_unlikely(!entry->nested &&
       (LUA_CALLBACK_STACK_SPARES == 0 || temporary ||
+       __atomic_load_n(&L->thread_exposed, __ATOMIC_RELAXED) || gethookmask(L) ||
        stacksize(L) > 1024 || L->call_bytes > 8 * 1024 ||
        L->allocation != NULL || L->storage_bytes != 0)))
     entry->discard = 1;

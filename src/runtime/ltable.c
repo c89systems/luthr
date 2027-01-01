@@ -39,6 +39,7 @@
 #include "lmempage.h"
 #include "lnursery.h"
 #include "lobject.h"
+#include "lpipe.h"
 #include "lscheduler.h"
 #include "lstate.h"
 #include "lstring.h"
@@ -6820,7 +6821,7 @@ int luaH_readselfmethod (lua_State *L, Udata *object, TString *key,
   if ((version & 1) || !strisinterned(key)) return 0;
   mt = __atomic_load_n(&object->metatable, __ATOMIC_ACQUIRE);
   if (mt == NULL) return 0;
-  if (key->shrlen == 4 &&
+  if (LUA_CHANNEL_METHOD_HINT && key->shrlen == 4 &&
       mt == __atomic_load_n(&G(L)->channel_meta, __ATOMIC_ACQUIRE) &&
       (gettableflags(mt) & LUA_TABLE_DIRECT_INDEX) &&
       __atomic_load_n(&object->metatable_version, __ATOMIC_ACQUIRE) == version) {

@@ -903,12 +903,12 @@ static void metatable (lua_State *L, int values) {
   lua_pushboolean(L, 0); lua_setfield(L, -2, "__metatable");
   /* Prove the original bindings while the table is private. All writers
   ** invalidate the direct index before modifying a published binding. */
-  if (values) {
+  if (LUA_CHANNEL_METHOD_HINT && values) {
     lua_pushliteral(L, "send");
     lua_pushliteral(L, "recv");
   }
   lua_lock(L);
-  if (values) {
+  if (LUA_CHANNEL_METHOD_HINT && values) {
     Table *mt = hvalue(s2v(L->top.p - 3));
     TValue index;
     if (luaA_localtable(L, mt) && mt->metatable == NULL &&

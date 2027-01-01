@@ -549,6 +549,7 @@ do
     for i = 1, rounds do q:send(i); assert(q:recv() == i) end
     q:send(17)
     mt.send = recv
+    collectgarbage("collect")
     assert(q:send(23) == 17 and other.send == recv)
     rawset(mt, "send", send)
     rawset(mt, "recv", function() return 41 end)

@@ -32,7 +32,7 @@ typedef struct LuaCallbackSlot {
   LuaExecution *owner;
   uint64_t lease;  /* odd while in use, advances on every reservation */
   unsigned index;
-  unsigned gc_calls;  /* provider calls since the last collection poll */
+  unsigned gc_calls;  /* collection cadence survives stack replacement */
   unsigned temporary;  /* rooted only for the current entry */
   char tail_padding[64 - sizeof(unsigned)];
 } LuaCallbackSlot;
@@ -46,6 +46,7 @@ typedef struct LuaCallback {
   lua_State *builder;  /* private stack for protected growth under its gate */
   uint64_t stamp;  /* unique identity for provider-local hints */
   unsigned limit, home;
+  unsigned overflow_gc_calls;  /* shared by temporary slots */
   struct global_State *global;  /* immutable from registration to teardown */
   const void *policy_settings;  /* registration-owned options for foreign entries */
   uint64_t admission;  /* extra stacks reserved or published, plus closure bit */

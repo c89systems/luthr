@@ -263,7 +263,10 @@ closure on separate coroutines in the same VM. The runtime adds stacks on
 demand. [Idle stack retention](runtime-contract.md#runtime-cache-policy)
 is bounded separately by `LUA_CALLBACK_STACK_SPARES`. Overflow stacks,
 oversized stacks and stacks with private allocator leases are released
-for collection on return. At zero, every execution stack is released.
+for collection on return. The same applies to stacks that return with an
+active hook or whose coroutine identity was exposed through Lua or the C
+API. At zero, every execution stack is released. Periodic collection
+polling continues when the callback stack is replaced.
 The scheduler's callback limit bounds outer foreign calls across registrations.
 By default, the scheduler admits two outer calls per managed slot. A provider
 keeps its admission while marshalling or waiting in native code. A second

@@ -556,6 +556,7 @@ struct lua_State {
   unsigned resume_active;
   unsigned close_active;  /* nesting depth, including recursive self-close */
   lu_byte private_spawn;  /* cleared permanently on observable identity */
+  lu_byte thread_exposed;  /* published as a Lua value */
   /* Host channel continuations, owned by this stack gate until publication. */
   struct LuaScheduledTask *wake_head, *wake_tail;
   unsigned wake_count;

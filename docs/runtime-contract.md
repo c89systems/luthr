@@ -89,6 +89,15 @@ An idle carrier releases the spare mappings and scheduler records after
 15 minutes of scheduler inactivity. It also drops the roots of
 reusable coroutine stacks so the collector can reclaim them.
 
+The reserve avoids remapping guarded stacks between bursts. Linux x86-64
+Release comparisons used Skynet and Wakeup Storm with one and three
+workers under both collectors. Disabling the reserve substantially
+increased Skynet batch time and CPU use. At 48 MiB, the paired cold
+one-worker Wakeup Storm p95 increased by 9–13% relative to 64 MiB while
+idle virtual size fell by about 15 MiB in that workload. The default
+preserves burst latency. The capacity and expiry bound retention per
+scheduler in hosts that run multiple VMs.
+
 `LUA_REGISTRY_FIELDS` sets the number of named binding hints on ordinary
 stacks. It accepts 0, 1, 2 and 4 and defaults to 4.
 `LUA_HOST_REGISTRY_FIELDS` sets the capacity for host-entry and registered
@@ -161,9 +170,18 @@ Every call runs the matcher against its current subject.
 registration may retain. It accepts 0 through 32 and defaults to 8.
 Each retained stack allows up to 1,024 value slots, 8 KiB of call frames
 and the bounded per-stack string cache. Larger stacks and stacks with
-private allocator leases are released for collection. Each registration
-has one private builder stack for initialization and replacement.
+private allocator leases are released for collection. Stacks with an
+active hook or a published Lua thread identity are also released. An
+application can associate arbitrary state with an exposed coroutine.
+Each registration has one private builder stack for initialization and
+replacement.
 The reserve size is independent of the number of admitted providers.
+
+`LUA_CHANNEL_METHOD_HINT` accepts 0 or 1 and defaults to 1. It uses
+one flag on the VM's channel metatable to certify the original `send`
+and `recv` bindings. As with Lua's metamethod presence flags, mutations
+clear the proof before publishing a new binding. No extra storage or roots are
+retained. At zero, calls resolve both methods through ordinary lookup.
 
 ## Parallel execution
 

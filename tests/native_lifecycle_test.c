@@ -626,15 +626,19 @@ static void *reserve_provider(void *context) {
   return NULL;
 }
 
-static void callback_stack_reserve(struct fixture *f) {
+static void callback_stack_reserve(struct fixture *f, int generational) {
   enum { providers = LUA_CALLBACK_STACK_SPARES + 2 };
   struct reserve_provider calls[providers];
   pthread_t threads[providers];
   f->callback_limit = providers;
   init_with_allocator(f, 3, 1);
-  execute(f->main, "entries=setmetatable({}, {__mode='v'})");
+  lua_gc(f->main, generational ? LUA_GCGEN : LUA_GCINC);
+  execute(f->main, "entries=setmetatable({}, {__mode='v'}); "
+                   "payloads=setmetatable({}, {__mode='k'})");
   require(luaL_loadstring(f->main,
-      "local i=...; entries[i]=coroutine.running(); return i") == LUA_OK);
+      "local i=...; assert(debug.gethook()==nil); "
+      "local thread=coroutine.running(); entries[i]=thread; payloads[thread]={i}; "
+      "if i==1 then debug.sethook(function() end, 'c') end; return i") == LUA_OK);
   require(luaCB_init(f->main, &f->callback, providers) == LUA_OK);
   lua_pop(f->main, 1);
   for (unsigned i = 0; i < providers; i++) {
@@ -643,6 +647,9 @@ static void callback_stack_reserve(struct fixture *f) {
   }
   wait_for(f, &f->callback_started, providers);
   require(luaSC_callbacks(&f->scheduler) == providers);
+  unsigned retained_slots = LUA_CALLBACK_STACK_SPARES > 0 ? LUA_CALLBACK_STACK_SPARES : 1;
+  require(__atomic_load_n(&f->callback.overflow_gc_calls, __ATOMIC_RELAXED) ==
+          providers - retained_slots);
   lua_gc(f->main, LUA_GCCOLLECT);
   execute(f->main, "local seen={}; for _,v in pairs(entries) do "
                    "assert(not seen[v]); seen[v]=true end");
@@ -660,17 +667,35 @@ static void callback_stack_reserve(struct fixture *f) {
     require(pthread_join(threads[i], NULL) == 0);
   lua_gc(f->main, LUA_GCCOLLECT);
   lua_getglobal(f->main, "entries");
-  unsigned retained = 0;
   for (unsigned i = 1; i <= providers; i++) {
-    if (lua_rawgeti(f->main, -1, i) == LUA_TTHREAD) retained++;
+    require(lua_rawgeti(f->main, -1, i) == LUA_TNIL);
     lua_pop(f->main, 1);
   }
-  require(retained == LUA_CALLBACK_STACK_SPARES);
+  execute(f->main, "assert(next(payloads)==nil)");
   struct reserve_provider oversized = {f, providers + 1, 1};
   reserve_provider(&oversized);
   lua_gc(f->main, LUA_GCCOLLECT);
   require(lua_rawgeti(f->main, -1, providers + 1) == LUA_TNIL);
   lua_pop(f->main, 2);
+  unregister_callback(f);
+  finish(f);
+}
+
+static void grow_callback_stack(lua_State *L, void *context) {
+  (void)context;
+  require(lua_checkstack(L, 4096));
+}
+
+static void callback_gc_budget(struct fixture *f, int generational) {
+  init(f);
+  lua_gc(f->main, generational ? LUA_GCGEN : LUA_GCINC);
+  register_callback(f, "return 42");
+  for (unsigned call = 1; call <= LUA_NATIVE_WORK_SLICE + 1; ++call) {
+    require(luaSC_callback(&f->scheduler, &f->callback, grow_callback_stack,
+                           NULL, NULL, 0, NULL) == LUA_OK);
+    require(f->callback.first.thread == f->callback.builder);
+    require(f->callback.first.gc_calls == call % LUA_NATIVE_WORK_SLICE);
+  }
   unregister_callback(f);
   finish(f);
 }
@@ -1314,7 +1339,13 @@ int main(int argc, char **argv) {
   else if (strcmp(argv[1], "callback_identity") == 0)
     callback_identity(f);
   else if (strcmp(argv[1], "callback_stack_reserve") == 0)
-    callback_stack_reserve(f);
+    callback_stack_reserve(f, 0);
+  else if (strcmp(argv[1], "callback_stack_reserve_generational") == 0)
+    callback_stack_reserve(f, 1);
+  else if (strcmp(argv[1], "callback_gc_budget") == 0)
+    callback_gc_budget(f, 0);
+  else if (strcmp(argv[1], "callback_gc_budget_generational") == 0)
+    callback_gc_budget(f, 1);
   else if (strcmp(argv[1], "callback_page_reserve") == 0)
     callback_page_reserve(f);
   else if (strcmp(argv[1], "callback_dispatch") == 0)
