@@ -9,14 +9,17 @@ local function mkdir(path)
     assert(os.execute(Data.command({"mkdir","-p",path})))
 end
 
-local function recording(directory,widths)
+local function recording(directory,widths,durations)
     mkdir(directory .. "/demo")
     mkdir(directory .. "/lua")
+    durations = durations or {{1001000000},{1009000000},{200000000000},
+                              {250000000000},{500000000000}}
     local demos = {}
     for _,name in ipairs(Results.demos) do
-        demos[name] = {widths=widths,samples=1,runtimes=Results.languages,path="demo",status=0}
+        demos[name] = {widths=widths,samples=#durations[1],runtimes=Results.languages,path="demo",status=0}
     end
-    Data.write(directory .. "/recording.json",Data.encode({version=1,demos=demos,lua_status=0}))
+    Data.write(directory .. "/recording.json",Data.encode({version=1,demos=demos,
+        lua_status=0,revision="test",created_utc="2027-01-01 00:00:00 UTC"}))
     Data.write(directory .. "/lua/metadata.json",'{"samples":1}')
     local lua = {"workload,collector,runtime,sample,repetitions,checksum,wall_ns,cpu_ns"}
     for _,name in ipairs(Results.workloads) do
@@ -28,11 +31,12 @@ local function recording(directory,widths)
     end
     Data.write(directory .. "/lua/samples.csv",table.concat(lua,"\n") .. "\n")
     local rows = {"runtime\tworkers\tprobes\trounds\tslots\tcpus\tsample\tstatus\tsum\twork_ns\tprobes_per_s\tprocess_s\tuser_s\tsystem_s\tpeak_kib"}
-    local durations = {1001000000,1009000000,200000000000,250000000000,500000000000}
     for _,width in ipairs(widths) do
         for i,runtime in ipairs(Results.languages) do
-            rows[#rows+1] = table.concat({runtime,4,100,100,width,width == 1 and "0" or "0,1",1,0,
-                42,durations[i],100000000000//durations[i],.2,.1,.1,1000},"\t")
+            for sample,ns in ipairs(durations[i]) do
+                rows[#rows+1] = table.concat({runtime,4,100,100,width,width == 1 and "0" or "0,1",sample,0,
+                    42,ns,100000000000//ns,.2,.1,.1,1000},"\t")
+            end
         end
     end
     Data.write(directory .. "/demo/samples.tsv",table.concat(rows,"\n") .. "\n")
@@ -63,6 +67,13 @@ local function check()
     assert(runs.rust.throughput == .5)
     assert(Show.value(runs.rust.throughput,"/s",1) == "0.5")
 
+    local even = work .. "/paired"
+    recording(even,{1},{{1000000000,9000000000},{4000000000,4000000000},
+                        {200000000000,200000000000},{250000000000,250000000000},
+                        {500000000000,500000000000}})
+    runs = Results.load(even).demos.fairness[1].runs
+    assert(runs.luthr.throughput == 20 and runs.go.throughput == 25)
+
     local default = work .. "/release/benchmarks"
     local cms = work .. "/cms-release/benchmarks/cms"
     mkdir(default)
@@ -73,6 +84,24 @@ local function check()
     assert(#pages == 1 and pages[1].report.rows[1].actual == 1234)
     assert(pages[1].report.path == Data.relative(summary,root))
     assert(#Reports.pages(default) == 0)
+
+    if Data.output("command -v script") then
+        local parallel = default .. "/parallel"
+        mkdir(parallel)
+        Data.write(parallel .. "/summary.csv",
+            "workload,wall_ns,upstream_wall_ns\nchurn,1000000,2000000\n")
+        local report = assert(Reports.pages(default)[1])
+        local expected = Reports.view(report,Show.reveal_time):lines()[12]
+        local player = Data.command({luthr,"-E",root .. "/animated_demo.lua",
+            "--no-intro","--duration","3","--replay",older,"--reports",default})
+        local terminal = Data.command({"script","-qefc","stty rows 50 cols 200; exec " ..
+            player,"/dev/null"})
+        local pipe = assert(io.popen("(sleep .4; printf ' \\t'; sleep .4; printf 'q') | " .. terminal))
+        local frames = pipe:read("a")
+        local ok = pipe:close()
+        assert(ok,frames:sub(-800))
+        assert(frames:find(expected,1,true),"saved report did not reveal its bar while paused")
+    end
 end
 
 local ok, failure = pcall(check)

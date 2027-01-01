@@ -170,7 +170,8 @@ for all five language bars. Longer means more work per second. The highest
 median throughput fills the track and shows the workload's unit, such as
 tasks/s or requests/s. The Go and Rust markers show whether Luthr had higher
 (↑), lower (↓), or equal (=) throughput on that workload and CPU budget.
-Rates use the recorded work count and duration, with rounding for display.
+Rates divide the recorded work count by the median duration, matching the
+headless summary. Rounding applies only to display.
 Failed series have no bar. The raw recordings retain the other measurements.
 
 - Use **Left** and **Right** to select a recorded CPU budget.

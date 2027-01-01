@@ -148,7 +148,10 @@ local function play(screen,record,options,pages)
             end
             if refresh then
                 last_cycle = Show.now()
-                if paused then paused = last_cycle end
+                if paused then
+                    paused = last_cycle
+                    last_cycle = paused - Show.reveal_time
+                end
             end
         end
     end

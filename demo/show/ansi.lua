@@ -193,6 +193,9 @@ function Show.ease(time)
     return 1-(1-x)^3
 end
 
+-- Includes the stagger for all dashboard lanes and saved-report rows.
+Show.reveal_time = 2
+
 function Show.bar(canvas,x,y,width,fraction,progress,color_value)
     canvas:fill(x,y,width,1,TRACK)
     local cells = math.min(width,math.ceil(width*fraction*progress))

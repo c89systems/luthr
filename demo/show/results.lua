@@ -66,11 +66,9 @@ local function measurement(rows, unit, tails, count)
         if user and system then return (user+system)*1e9 end
     end)
     local rss = median(rows, "peak_kib")
-    local throughput = Data.median(rows, function(row)
-        local units, ns = Data.positive(row[unit]), Data.positive(row.work_ns)
-        if units and ns then return units*1e9/ns end
-    end)
-    if not wall or not cpu or not rss or not throughput then return end
+    local units = rows[1] and Data.positive(rows[1][unit])
+    if not wall or not cpu or not rss or not units then return end
+    local throughput = units*1e9/wall
     local p99
     if complete(tails, count) then
         p99 = Data.median(tails, function(row)
