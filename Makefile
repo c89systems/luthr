@@ -87,7 +87,7 @@ help:
 	  'make benchmark-wakeup-storm: bursts of worker wakeups (native Linux)' \
 	  'make benchmark-allocation-churn: short-lived binary trees (native Linux)' \
 	  'make benchmark-suite: run all eleven demos serially (native Linux)' \
-	  'make benchmark-show: capture the Lua and language suites and play them in a 200x50 ANSI dashboard' \
+	  'make benchmark-show: play the latest complete capture in a 200x50 ANSI dashboard, capturing if needed' \
 	  'make benchmark-show-capture: save the same measurements for offline playback' \
 	  '  BENCH_RUNTIMES="luthr go dotnet rust python3" BENCH_SLOTS="1 2" BENCH_SAMPLES=3' \
 	  'Set TEST_RUNNER for local cross-target tests and PERFORMANCE_GATE=ON to enable timing gates.' \

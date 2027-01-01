@@ -153,21 +153,24 @@ build/release/luthr animated_demo.lua
 Use a truecolor terminal with UTF-8 and at least **200 columns by 50
 rows**. A larger terminal centers the viewport. The intro uses the moves
 from [the cube solve](../logos/solve.js) and rasterizes the original logo
-lettering into terminal half blocks. The show then runs the existing
-Lua and demo benchmarks serially and animates the recorded results.
-The benchmark processes run with the renderer idle.
+lettering into terminal half blocks. The show plays the newest complete
+recording with all Lua lanes and all requested demo runtimes and CPU
+budgets. If none is available, it captures fresh results with the
+renderer idle. Use `--recapture` to capture again before playback.
+Recording and report paths are displayed relative to the repository.
+The default capture includes one CPU and up to three CPUs. Playback
+starts at the largest recorded CPU budget.
 
 The main view fits all 19 Lua workloads under both collector settings
 beside all 11 concurrency demos. Each Lua row shows the ratio of
 upstream and Luthr medians, with parity in the middle and faster Luthr
-runs extending to the right. Each language row compares the same work
-and CPU mask, with bars drawn relative to the best measured value in
-that row. The displayed values are the medians of complete runs. Failed
-series have no bar. CPU and RSS include setup and warmup. Round p99 is
-the median of per-run p99 values and requires at least 100 rounds per run.
+runs extending to the right. On the right, each demo has a shared scale
+for all five language bars. The fastest median wall time fills the track
+and is labeled beside it. Failed series have no bar. The raw recordings
+retain the other measurements.
 
 - Use **Left** and **Right** to select a recorded CPU budget.
-- Press **M** to switch metrics, **Space** to pause, or **Q** to quit.
+- Press **Space** to pause or **Q** to quit.
 - Press **Tab** to view any saved host pool, scheduler, native, PSLog,
   GC, scale, CMS, application and embedding reports under
   `build/release/benchmarks/`. Saved reports include their source path
@@ -188,7 +191,10 @@ The show defaults to Luthr, Go, Rust, .NET and Python. Set
 overrides as `benchmark-suite`. Set `BENCH_SHOW_LUA_DIVISOR` for a shorter
 Lua run where a workload supports reduced work. The view shows the
 divisor and each demo's measured inputs. Luthr runs both capture and
-playback on native Linux. Use `--no-intro` to skip the cube or
+playback on native Linux. When .NET 10 is unavailable and a newer runtime
+is installed, the show defaults to .NET major roll-forward. A
+`DOTNET_ROLL_FORWARD` value overrides that default, and the recording and
+dashboard identify the policy used. Use `--no-intro` to skip the cube or
 `--frame dashboard` for a single ANSI frame. The Python comparison still
 uses Python 3.11 or later when selected.
 

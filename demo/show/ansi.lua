@@ -10,11 +10,6 @@ local labels = {luthr="LUTHR", go="GO", rust="RUST", dotnet=".NET", python3="PYT
 local bold_bit = 1<<48
 
 Show.width, Show.height = W, H
-Show.metrics = {
-    {"wall", "TIMED WALL", "ms", false, 1e6}, {"cpu", "PROCESS CPU", "ms", false, 1e6},
-    {"throughput", "THROUGHPUT", "/s", true, 1}, {"rss", "PEAK RSS", "MiB", false, 1024},
-    {"p99", "ROUND P99", "ms", false, 1e6},
-}
 Show.palette = {bg=BG, panel=PANEL, alt=ALT, track=TRACK, text=TEXT, muted=MUTED,
                 cyan=CYAN, green=GREEN, orange=ORANGE, pink=PINK, ink=INK}
 
@@ -261,121 +256,116 @@ function Show.value(value,unit,divisor)
     return (value >= 100 and "%.1f" or value >= 1 and "%.2f" or "%.3f"):format(value)
 end
 
-local function lua_cell(canvas,x,y,pair,mode,progress)
-    local half = 9
+local function lua_cell(canvas,x,y,pair,progress)
+    local half = 6
     canvas:fill(x,y,2*half+1,1,TRACK)
     local color_value,label = MUTED,"—"
     if pair then
-        local ratio = pair[1][mode]/pair[2][mode]
+        local ratio = pair[1].wall/pair[2].wall
         local length = math.min(half,math.ceil(half*math.abs(math.log(ratio,2))/2*progress))
         if length>0 and ratio<1 then canvas:fill(x+half-length,y,length,1,PINK)
-        elseif length>0 then canvas:fill(x+half+1,y,length,1,CYAN) end
+        elseif length>0 and ratio>1 then canvas:fill(x+half+1,y,length,1,CYAN) end
         color_value = ratio>1 and CYAN or ratio<1 and PINK or MUTED
         label = ("%.2f×"):format(ratio)
     end
     canvas:text(x+half,y,"│",TEXT,TRACK)
-    canvas:text(x+20,y,string.rep(" ",math.max(0,7-assert(utf8.len(label)))) .. label,color_value,nil,true)
+    canvas:text(x+14,y,string.rep(" ",math.max(0,6-assert(utf8.len(label)))) .. label,color_value,nil,true)
 end
 
-local function header(canvas,record,width,metric,paused)
+local function header(canvas,record,width,paused)
     Show.framing(canvas)
     local info = record.info
     canvas:text(4,2," LUTHR ",INK,CYAN,true)
     canvas:text(13,2,"BENCHMARKS",TEXT,nil,true)
     local revision = info.revision .. (info.dirty_worktree and " + local edits" or "")
-    local target = info.target .. (info.config and (" " .. info.config) or "")
-    canvas:text(4,4,table.concat({revision,target,info.created_utc},"  •  "),MUTED,nil,false,87)
-    local passed,attempted = 0,0
-    for _,name in ipairs(Results.demos) do
-        local demo = record.demos[name][width]
-        if demo then
-            for _ in pairs(demo.runs) do passed,attempted=passed+1,attempted+1 end
-            for _ in pairs(demo.failed) do attempted=attempted+1 end
-        end
-    end
-    local partial = record.lua_count ~= 38 or passed ~= attempted
+    canvas:text(4,4,revision .. "  •  " .. info.created_utc,MUTED)
+    local partial = not Results.success(record)
     canvas:text(4,6,paused and "PLAYBACK PAUSED" or partial and "PARTIAL RECORDING" or "VERIFIED PLAYBACK",
         (paused or partial) and ORANGE or GREEN,nil,true)
-    canvas:text(95,2,("%02d / 38  LUA LANES"):format(record.lua_count),CYAN,nil,true)
-    canvas:text(123,2,("%02d / %02d  LANGUAGE SERIES"):format(passed,attempted),CYAN,nil,true)
-    canvas:text(165,2,("CPU BUDGET  %02d"):format(width),GREEN,nil,true)
-    canvas:text(95,4,"Timed inputs and raw samples from the normal runners",MUTED)
-    canvas:text(95,6,"UPSTREAM LUA 5.5.1   /   " .. metric,TEXT,nil,true)
+    canvas:text(76,2,("CONCURRENCY DEMOS   /   %d %s"):format(width,width == 1 and "CPU" or "CPUs"),GREEN,nil,true)
     Show.rule(canvas,4,7,W-8)
 end
 
-function Show.dashboard(record,width,metric,elapsed,paused,focus,extra)
-    local mode,title,unit,higher,divisor = table.unpack(Show.metrics[metric])
+local function race_bands(canvas,x,y,width,spans,rail)
+    for row=0,2 do
+        local top,bottom = spans[2*row+1],spans[2*row+2]
+        for column=1,width do
+            local upper = column <= top.length and top.color or rail
+            local lower = bottom and column <= bottom.length and bottom.color or rail
+            local cell = (y+row)*W+x+column
+            canvas.chars[cell] = upper == lower and " " or "▀"
+            canvas.attrs[cell] = style(upper,lower)
+        end
+    end
+end
+
+local function race_row(canvas,y,name,demo,reveal,focused)
+    local bg = focused and TRACK or (y%2 == 0 and ALT or PANEL)
+    canvas:fill(74,y,123,3,bg)
+    canvas:text(76,y,name:gsub("_"," "),focused and CYAN or TEXT,nil,true)
+    if not demo then return end
+    local spans,best,winner,ties = {},nil,nil,0
+    for _,runtime in ipairs(ordered) do
+        local run = demo.runs[runtime]
+        local time = run and run.wall
+        if time and (not best or time < best) then
+            best,winner,ties = time,runtime,1
+        elseif time and time == best then
+            ties = ties+1
+        end
+    end
+    if not best then
+        canvas:text(76,y+1,"NO RESULT",MUTED)
+        return
+    end
+    local width = 96
+    local label = ties == 1 and labels[winner] .. " LEADS" or ("%d-WAY TIE"):format(ties)
+    canvas:text(76,y+1,label,ties == 1 and colors[winner] or TEXT,nil,true)
+    canvas:text(76,y+2,Show.value(best,"ms",1e6) .. " ms",MUTED)
+    local rail = lerp(bg,TEXT,.15)
+    for i,runtime in ipairs(ordered) do
+        local run = demo.runs[runtime]
+        local time = run and run.wall
+        local color = colors[runtime]
+        local length = time and math.floor(width*(best/time)*reveal) or 0
+        spans[i] = {length=length,color=time == best and color or lerp(bg,color,.65)}
+    end
+    race_bands(canvas,99,y,width,spans,rail)
+end
+
+function Show.dashboard(record,width,elapsed,paused,focus,extra)
     local canvas = Show.canvas()
-    header(canvas,record,width,title,paused)
-    canvas:fill(3,8,87,39,PANEL)
-    canvas:fill(92,8,105,39,PANEL)
-    local lua_mode = mode == "cpu" and "cpu" or "wall"
-    canvas:text(5,8,"LUTHR vs LUA   /   1 CPU   /   " .. lua_mode:upper() .. " SPEEDUP",CYAN,nil,true)
-    canvas:text(94,8,("CONCURRENCY DEMOS   /   MEDIAN %s (%s)"):format(title,unit),CYAN,nil,true)
-    canvas:text(32,9,"INCREMENTAL",MUTED,nil,true)
-    canvas:text(60,9,"GENERATIONAL",MUTED,nil,true)
-    for i,runtime in ipairs(ordered) do canvas:text(113+(i-1)*16,9,labels[runtime],colors[runtime],nil,true) end
+    header(canvas,record,width,paused)
+    canvas:fill(3,8,69,39,PANEL)
+    canvas:fill(74,8,123,39,PANEL)
+    canvas:text(5,8,"LUTHR vs UPSTREAM LUA 5.5.1   /   1 CPU",CYAN,nil,true)
+    canvas:text(25,9,"INCREMENTAL",MUTED,nil,true)
+    canvas:text(48,9,"GENERATIONAL",MUTED,nil,true)
+    canvas:text(76,9,"WALL TIME",TEXT,nil,true)
+    for i,runtime in ipairs(ordered) do
+        canvas:text(99+(i-1)*20,9,"━ " .. labels[runtime],colors[runtime],nil,true)
+    end
     for i,name in ipairs(Results.workloads) do
         local y = 8+2*i
-        canvas:fill(3,y,87,1,i%2 == 1 and ALT or PANEL)
-        canvas:text(5,y,name:gsub("_"," "),TEXT,nil,i%2 == 1)
+        canvas:fill(3,y,69,1,i%2 == 1 and ALT or PANEL)
+        canvas:text(5,y,name:gsub("_"," "),TEXT,nil,i%2 == 1,19)
         local reveal = Show.ease((elapsed-.04*(i-1))/.95)
         for column,collector in ipairs(Results.collectors) do
-            lua_cell(canvas,32+28*(column-1),y,record.lua[name .. "/" .. collector],lua_mode,reveal)
+            lua_cell(canvas,25+23*(column-1),y,record.lua[name .. "/" .. collector],reveal)
         end
     end
     focus = focus%#Results.demos+1
     for i,name in ipairs(Results.demos) do
-        local y,demo = 7+3*i,record.demos[name][width]
-        local bg = i == focus and TRACK or i%2 == 1 and ALT or PANEL
-        canvas:fill(92,y,105,2,bg)
-        canvas:text(94,y,name:gsub("_"," "),i == focus and CYAN or TEXT,nil,true)
-        if demo then
-            local reveal,best = Show.ease((elapsed-.065*(i-1))/1.15),nil
-            for _,run in pairs(demo.runs) do
-                local v = run[mode]
-                if v and v>0 then best = best and (higher and math.max(best,v) or math.min(best,v)) or v end
-            end
-            for column,runtime in ipairs(ordered) do
-                local x = 113+16*(column-1)
-                local run = demo.runs[runtime]
-                local v = run and run[mode]
-                if v then
-                    if best and v>0 then
-                        Show.bar(canvas,x,y,13,higher and v/best or best/v,reveal,colors[runtime])
-                    end
-                    canvas:text(x,y+1,Show.value(v,unit,divisor),colors[runtime],nil,v==best,14)
-                elseif demo.failed[runtime] then
-                    canvas:text(x,y+1,"FAILED",PINK)
-                else
-                    canvas:text(x,y+1,"—",MUTED)
-                end
-            end
-        end
+        race_row(canvas,7+3*i,name,record.demos[name][width],
+            Show.ease((elapsed-.065*(i-1))/1.15),i == focus)
     end
-    local name = Results.demos[focus]
-    local demo = record.demos[name][width]
-    if demo then
-        canvas:text(94,44,name:gsub("_"," "):upper(),CYAN,nil,true)
-        canvas:text(94,45,demo.inputs,TEXT,nil,false,100)
-        canvas:text(94,46,("CPU mask %s   •   %d runs per language   •   %s for throughput")
-            :format(demo.cpus,demo.samples,demo.unit),MUTED,nil,false,100)
-    end
-    canvas:text(5,47,"Left of │ slower    Right faster    Log₂ scale, capped at 0.25×–4×",MUTED)
-    canvas:text(94,47,"Bar length relative to best in row   •   Python uses one event loop",MUTED)
-    canvas:text(4,48,"←/→ CPU budget   M Metric   SPACE Pause   Q Quit",TEXT,nil,true)
-    if extra then canvas:text(94,48,"TAB Saved reports",TEXT,nil,true) end
+    canvas:text(5,47,"Left of │ slower    Right faster",MUTED)
+    canvas:text(76,45,"Full bar = fastest for this workload",MUTED)
+    canvas:text(4,48,"←/→ CPU budget   SPACE Pause   Q Quit",TEXT,nil,true)
+    if extra then canvas:text(76,48,"TAB Saved reports",TEXT,nil,true) end
     if record.info.dotnet_roll_forward and record.info.dotnet_roll_forward ~= "" then
         canvas:text(164,48,".NET roll-forward " .. record.info.dotnet_roll_forward,MUTED,nil,false,33)
     end
-    canvas:text(4,49,("Lua: %d runs per lane, CPU %d, work divisor %d")
-        :format(record.info.lua_samples,record.info.lua_cpu,record.info.lua_work_divisor),MUTED)
-    local context = (mode=="cpu" or mode=="rss") and "CPU/RSS includes setup and warmup" or
-        mode=="p99" and "Round p99 shown only with ≥100 rounds per run" or
-        mode=="throughput" and "Throughput uses each workload’s own units" or
-        "Lower wall time is faster for the same verified work"
-    canvas:text(94,49,context,MUTED)
     return canvas
 end
 

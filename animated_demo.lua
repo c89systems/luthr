@@ -10,12 +10,14 @@ local root = absolute(source)
 local Results = assert(loadfile(modules .. "results.lua"))(Data,root)
 local Show = assert(loadfile(modules .. "ansi.lua"))(Data,Results)
 local Logo = assert(loadfile(modules .. "logo.lua"))(Data,root)
-local Reports = assert(loadfile(modules .. "reports.lua"))(Data,Show)
+local Reports = assert(loadfile(modules .. "reports.lua"))(Data,Show,root)
 
 local usage = [[
 Luthr benchmark show (200×50 truecolor terminal)
-Usage: luthr animated_demo.lua [--replay RECORDING | --capture-only] [options]
+Usage: luthr animated_demo.lua [--replay RECORDING | --recapture | --capture-only] [options]
 
+  --recapture              Collect fresh measurements before playback
+  --capture-only           Collect fresh measurements without playback
   --reports DIRECTORY      Saved reports to browse with Tab (default: benchmarks under the build directory)
   --embed-report FILE      Select an embedding summary.tsv
   --no-intro               Start at the dashboard
@@ -33,7 +35,7 @@ local function arguments()
     local options = {build_dir=root .. "/build/release", cmake="cmake", target="x86_64-linux-gnu",
         config="Release", samples=os.getenv("BENCH_SAMPLES") or 3, warmups=2,
         lua_work_divisor=os.getenv("BENCH_SHOW_LUA_DIVISOR") or 1, duration=0, at=4}
-    local switches = {["capture-only"]=true, ["no-intro"]=true}
+    local switches = {["capture-only"]=true, recapture=true, ["no-intro"]=true}
     local valued = {replay=true,reports=true,["embed-report"]=true,frame=true,
         cmake=true,["build-dir"]=true,target=true,config=true,luthr=true,library=true,
         clock=true,lua=true,upstream=true,["reference-library"]=true,output=true,
@@ -50,10 +52,11 @@ local function arguments()
             options[key],i = assert(arg[i+1],"missing value for " .. arg[i]),i+2
         end
     end
-    assert(not (options.replay and options.capture_only), "choose capture or replay")
+    assert(not (options.replay and (options.capture_only or options.recapture)), "choose capture or replay")
     if options.frame then
         assert(options.frame == "intro" or options.frame == "dashboard", "unknown frame type")
         assert(options.frame == "intro" or options.replay, "--frame dashboard requires --replay")
+        assert(not (options.recapture or options.capture_only), "--frame only supports playback")
     end
     for _, name in ipairs({"samples","warmups","lua_work_divisor","duration","at"}) do
         local number = tonumber(options[name])
@@ -99,7 +102,7 @@ end
 
 local function play(screen,record,options,pages)
     local widths = #record.widths>0 and record.widths or {1}
-    local width,metric,page = 1,1,1
+    local width,page = #widths,1
     local reports = false
     local started = Show.now()
     local last_cycle,paused = started,nil
@@ -111,13 +114,10 @@ local function play(screen,record,options,pages)
         if elapsed>9 and not paused then
             last_cycle,elapsed = now,0
             if reports then page = cycle(page,1,#pages)
-            else
-                metric = cycle(metric,1,#Show.metrics)
-                if metric == 1 then width = cycle(width,1,#widths) end
-            end
+            else width = cycle(width,1,#widths) end
         end
         local canvas = reports and Reports.view(pages[page],elapsed) or
-            Show.dashboard(record,widths[width],metric,elapsed,paused~=nil,(time-started)//4,#pages>0)
+            Show.dashboard(record,widths[width],elapsed,paused~=nil,(time-started)//4,#pages>0)
         screen:draw(canvas)
         local keys = screen:input(75):lower()
         for key in keys:gmatch(".") do
@@ -136,8 +136,6 @@ local function play(screen,record,options,pages)
                 local step = key == "l" and 1 or -1
                 if reports then page = cycle(page,step,#pages)
                 else width = cycle(width,step,#widths) end
-            elseif key == "m" and not reports then
-                metric = cycle(metric,1,#Show.metrics)
             else
                 refresh = false
             end
@@ -150,10 +148,11 @@ local function play(screen,record,options,pages)
 end
 
 local function completion(record)
-    print("Recording: " .. record.directory)
+    local directory = Data.relative(record.directory,root)
+    print("Recording: " .. directory)
     if Results.success(record) then return 0 end
     io.stderr:write("Capture has incomplete results. See the failed series and runner logs in ",
-                   record.directory,".\n")
+                   directory,".\n")
     return 1
 end
 
@@ -176,10 +175,15 @@ end
 local function main()
     local options = arguments()
     if not options then io.write(usage); return 0 end
-    local record = options.replay and Results.load(options.replay) or nil
+    local record
+    if options.replay then
+        record = Results.load(options.replay)
+    elseif not (options.frame or options.recapture or options.capture_only) then
+        record = Results.latest(options.output)
+    end
     if options.frame then
         local canvas = options.frame == "intro" and Show.intro(Logo.render(Logo.sequence(),options.at),1)
-            or Show.dashboard(record,record.widths[1] or 1,1,options.at,false,0,false)
+            or Show.dashboard(record,record.widths[#record.widths] or 1,options.at,false,0,false)
         io.write(table.concat(canvas:lines(),"\27[0m\n"),"\27[0m\n")
         return 0
     end

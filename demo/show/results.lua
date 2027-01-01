@@ -9,6 +9,7 @@ Results.workloads = {"integers", "floating_point", "tables", "closures", "string
     "utf8_binary", "buffered_io", "math_library", "module_loading", "calendar",
     "debug_hooks", "allocation_gc", "native_callbacks", "streaming"}
 Results.collectors = {"incremental", "generational"}
+local default_runtimes = table.concat(Results.languages, " ")
 
 local function complete(rows, count)
     if #rows ~= count then return false end
@@ -135,7 +136,10 @@ local function load_demo(path, spec)
 end
 
 function Results.load(directory)
-    local info = Data.json(assert(Data.read(directory .. "/recording.json")))
+    local path = directory .. "/recording.json"
+    local manifest = Data.read(path)
+    if not manifest then error("cannot read " .. Data.relative(path,root),0) end
+    local info = Data.json(manifest)
     assert(info.version == 1, "unsupported benchmark recording version")
     local data = {directory=directory, info=info, demos={}, widths={}}
     local widths = {}
@@ -165,10 +169,23 @@ local function cpu_list()
     return cpus
 end
 
+local function default_slots(cpus)
+    if #cpus < 2 then return "1" end
+    return "1 " .. math.min(3,#cpus)
+end
+
 local function variables(name, fallback)
     local result = {}
     for token in (os.getenv(name) or fallback):gmatch("%S+") do result[#result+1] = token end
     return result
+end
+
+local function demo_runtimes(name)
+    return variables(name:upper() .. "_RUNTIMES", os.getenv("BENCH_RUNTIMES") or default_runtimes)
+end
+
+local function demo_widths(name, defaults)
+    return variables(name:upper() .. "_SLOTS", defaults)
 end
 
 local function valid_unique(values, allowed)
@@ -191,42 +208,58 @@ local function measure(arguments, env, log)
     return ok and 0 or (reason == "signal" and 128+status or status)
 end
 
+local function dotnet_policy()
+    local policy = os.getenv("DOTNET_ROLL_FORWARD")
+    local installed = Data.output("dotnet --list-runtimes 2>/dev/null") or ""
+    local newer = false
+    for major in installed:gmatch("Microsoft%.NETCore%.App (%d+)%.") do
+        if tonumber(major) == 10 then return policy end
+        newer = newer or tonumber(major) > 10
+    end
+    assert(newer, "the .NET benchmarks need Microsoft.NETCore.App 10.x or newer (dotnet --list-runtimes)")
+    return policy and policy ~= "" and policy or "Major"
+end
+
 function Results.capture(args, progress)
     local cpus = cpu_list()
     assert(#cpus > 0, "no CPUs available")
     local directory = args.output
-    local env = {BENCH_RUNTIMES=os.getenv("BENCH_RUNTIMES") or table.concat(Results.languages, " "),
-        BENCH_SLOTS=os.getenv("BENCH_SLOTS") or "1",
+    local env = {BENCH_RUNTIMES=os.getenv("BENCH_RUNTIMES") or default_runtimes,
+        BENCH_SLOTS=os.getenv("BENCH_SLOTS") or default_slots(cpus),
         BENCH_SAMPLES=os.getenv("BENCH_SAMPLES") or tostring(args.samples)}
-    local supported, specs = {}, {}
+    local supported, specs, uses_dotnet = {}, {}, false
     for _, runtime in ipairs(Results.languages) do supported[runtime] = true end
     for _, name in ipairs(Results.demos) do
         local prefix = name:upper()
-        local runtimes = variables(prefix .. "_RUNTIMES", env.BENCH_RUNTIMES)
-        local widths = variables(prefix .. "_SLOTS", env.BENCH_SLOTS)
+        local runtimes = demo_runtimes(name)
+        local widths = demo_widths(name,env.BENCH_SLOTS)
         local samples = math.tointeger(os.getenv(prefix .. "_SAMPLES") or env.BENCH_SAMPLES)
         assert(samples and samples >= 1 and samples <= 9999 and
             valid_unique(runtimes, function(runtime) return supported[runtime] end) and
             valid_unique(widths, function(w) return w:match("^[1-9]%d*$") and tonumber(w) <= #cpus end),
             "invalid samples, CPU budgets, or runtimes for " .. name)
         for i, width in ipairs(widths) do widths[i] = tonumber(width) end
+        for _, runtime in ipairs(runtimes) do uses_dotnet = uses_dotnet or runtime == "dotnet" end
         specs[name] = {widths=widths, samples=samples, runtimes=runtimes}
     end
+    if uses_dotnet then env.DOTNET_ROLL_FORWARD = dotnet_policy() end
     local digests = {}
     for _, path in ipairs({args.lua, args.luthr, args.upstream, args.clock, args.library,
                            args.reference_library}) do
-        local sum = output({"sha256sum", "--", path})
+        local sum = Data.output(Data.command({"sha256sum","--",path}) .. " 2>/dev/null")
+        if not sum then error("cannot read benchmark executable or library " .. Data.relative(path,root),0) end
         digests[path:match("[^/]+$")] = assert(sum:match("^%x+"))
     end
     assert(os.execute(Data.command({"mkdir", "-p", "--", directory})))
     local out = output({"mktemp", "-d", directory .. "/" .. os.date("!%Y%m%dT%H%M%SZ") .. "-XXXXXX"})
+    local display = Data.relative(out,root)
     local meta = {version=1, created_utc=os.date("!%Y-%m-%d %H:%M:%S UTC"),
         revision=output({"git", "-C", root, "rev-parse", "--short", "HEAD"}),
         dirty_worktree=Data.output(Data.command({"git", "-C", root, "status", "--porcelain"})) ~= "",
         target=args.target, config=args.config, lua_samples=args.samples,
         lua_cpu=cpus[1], lua_work_divisor=args.lua_work_divisor, artifact_sha256=digests,
-        dotnet_roll_forward=os.getenv("DOTNET_ROLL_FORWARD") or "", demos={}}
-    progress(0, "Upstream Lua comparison", out)
+        dotnet_roll_forward=env.DOTNET_ROLL_FORWARD or "", demos={}}
+    progress(0, "Upstream Lua comparison", display)
     meta.lua_status = measure({args.cmake, "-Dupstream=" .. args.upstream, "-Dluthr=" .. args.lua,
         "-Dscript=" .. root .. "/tests/e2e/benchmark.lua", "-Dmodule_dir=" .. args.clock:match("^(.*)/"),
         "-Drunner=taskset;-c;" .. cpus[1], "-Dtarget=" .. args.target, "-Dconfig=" .. args.config,
@@ -235,7 +268,7 @@ function Results.capture(args, progress)
         "-P", root .. "/tests/e2e/BenchmarkLua.cmake"},
         {GLIBC_TUNABLES="glibc.pthread.stack_cache_size=0"}, out .. "/lua.log")
     for i, name in ipairs(Results.demos) do
-        progress(i, name:gsub("_", " "):gsub("(%a)(%w*)", function(a, b) return a:upper() .. b end), out)
+        progress(i, name:gsub("_", " "):gsub("(%a)(%w*)", function(a, b) return a:upper() .. b end), display)
         local demo_dir, log = out .. "/" .. name, out .. "/" .. name .. ".log"
         local spec = specs[name]
         spec.status = measure({"bash", root .. "/demo/" .. name .. "/run.sh",
@@ -249,14 +282,45 @@ function Results.capture(args, progress)
 end
 
 function Results.success(data)
-    if data.lua_count ~= 38 or data.info.lua_status ~= 0 then return false end
-    for name, spec in pairs(data.info.demos) do
-        if spec.status ~= 0 then return false end
-        for _, demo in pairs(data.demos[name]) do
-            if next(demo.failed) then return false end
+    if data.lua_count ~= #Results.workloads * #Results.collectors or data.info.lua_status ~= 0 then return false end
+    for _, name in ipairs(Results.demos) do
+        local lanes = data.demos[name]
+        if data.info.demos[name].status ~= 0 or not next(lanes) then return false end
+        for _, demo in pairs(lanes) do
+            if not next(demo.runs) or next(demo.failed) then return false end
         end
     end
     return true
+end
+
+local function covers(record, required)
+    for name, spec in pairs(required) do
+        for _, width in ipairs(spec.widths) do
+            local lane = record.demos[name][tonumber(width)]
+            if not lane then return false end
+            for _, runtime in ipairs(spec.runtimes) do
+                if not lane.runs[runtime] then return false end
+            end
+        end
+    end
+    return true
+end
+
+function Results.latest(directory)
+    local found = Data.output(Data.command({"find",directory,"-mindepth","2","-maxdepth","2",
+        "-name","recording.json","-type","f","-printf","%h\\0"}) .. " 2>/dev/null") or ""
+    local candidates = {}
+    for path in found:gmatch("[^%z]+") do candidates[#candidates+1] = path end
+    table.sort(candidates, function(a,b) return a>b end)
+    local required = {}
+    local slots = os.getenv("BENCH_SLOTS") or default_slots(cpu_list())
+    for _, name in ipairs(Results.demos) do
+        required[name] = {widths=demo_widths(name,slots), runtimes=demo_runtimes(name)}
+    end
+    for _, path in ipairs(candidates) do
+        local ok, record = pcall(Results.load,path)
+        if ok and Results.success(record) and covers(record, required) then return record end
+    end
 end
 
 return Results

@@ -30,6 +30,11 @@ function Data.output(command)
     return ok and value:match("^%s*(.-)%s*$") or nil
 end
 
+function Data.relative(path, root)
+    return assert(Data.output(Data.command({"realpath","-ms","--relative-to=" .. root,"--",path})),
+                  "cannot display path relative to the repository")
+end
+
 function Data.fields(line, separator)
     local fields = {}
     if separator ~= "," then

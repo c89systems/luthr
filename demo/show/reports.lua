@@ -1,4 +1,4 @@
-local Data, Show = ...
+local Data, Show, repository = ...
 local Reports = {}
 local palette = Show.palette
 local rows_per_page = 36
@@ -75,7 +75,8 @@ local function report_file(title,path,field,reference,higher)
         end
     end
     if #rows == 0 then return end
-    return {title=title,path=path,higher=higher,rows=rows,modified=os.date("!%Y-%m-%d %H:%M UTC",modified)}
+    return {title=title,path=Data.relative(path,repository),higher=higher,rows=rows,
+            modified=os.date("!%Y-%m-%d %H:%M UTC",modified)}
 end
 
 function Reports.pages(root, embedding)
