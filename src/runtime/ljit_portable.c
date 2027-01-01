@@ -246,6 +246,9 @@ l_sinline __attribute__((always_inline)) unsigned nativecallloop (
           if (gethookmask(L)) return offset;
           if (GETARG_B(ins) != 0 && GETARG_C(ins) == 1)
             completed = luaD_tryloopcall(frame, dst, offset);
+          else if (GETARG_B(ins) == 2 && GETARG_C(ins) == 2 &&
+                   checktag(s2v(dst), LUA_VMCF) && fvalue(s2v(dst)) == luaB_cocreate)
+            completed = luaD_tryloopactivation(frame, dst, offset);
           else completed = luaD_tryloopresults(frame, dst, offset);
         }
         if (completed == 0) return offset;

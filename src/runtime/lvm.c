@@ -1665,7 +1665,7 @@ static __attribute__((noinline)) unsigned runnativeloop (lua_State *L,
   if (frame.detached != NULL) luaD_finishloopstack(&frame, resume);
 #endif
   lua_assert(frame.call == L->ci);
-  return resume;
+  return frame.entry != ip ? cast_uint(frame.entry - ip) : resume;
 }
 
 /* Commit a bounded prefix. A miss can still enter the compiled loop.

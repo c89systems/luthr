@@ -1515,7 +1515,7 @@ CODEGEN int luaJ_emit (const Proto *p, const LuaLoopSite *site,
         emit(&e, 0x4c, 0x89, 0xe7);  /* rdi = frame */
         argument(&e, 6, a);
         indexarg(&e, 2, pc);
-        budgetcall(&e, luaJ_calltarget(site->flags, b, c), 1);
+        budgetcall(&e, luaJ_calltarget(p, body + pc, site->flags, b, c), 1);
         loadbase(&e);
         opcodepc(&e, pc + 1);
         exitif(&e, NEGATIVE);

@@ -806,7 +806,7 @@ static int emitfor (Emitter *e, const Proto *p, const LuaLoopSite *site,
         framearg(e);
         addoffset(e, 1, BASE, slot(a));
         immediate(e, 2, pc);
-        call(e, luaJ_calltarget(site->flags, b, c));
+        call(e, luaJ_calltarget(p, body + pc, site->flags, b, c));
         resumeafter(e, pc + 1, site->words);
         continue;
       default:

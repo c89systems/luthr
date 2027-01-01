@@ -172,6 +172,12 @@ After submitting it as an SDK task, leave its stack to the scheduler.
 The host can wait for completion or integrate a nonblocking completion
 descriptor into its event loop.
 
+A compiled Lua loop can complete a first resume on the current stack when
+the new coroutine's handle is consumed immediately and its first activation
+can only read scalar values until return or yield. A call or operation that
+can observe the handle uses the ordinary coroutine stack and ownership
+protocol. Lua hooks and execution limits use ordinary dispatch.
+
 The scheduler sizes managed parallelism once at startup. By default it
 uses the available logical CPUs, subject to CPU quota and the worker
 ceiling. A spare worker needs room above the slot count. Native calls

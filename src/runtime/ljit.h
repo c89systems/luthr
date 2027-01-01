@@ -4,6 +4,7 @@
 
 #include "ldo.h"
 #include "lmempage.h"
+#include "lopcodes.h"
 
 enum LuaLoopAccess {
   LUA_LOOP_STORAGE,    /* the next instruction can read table storage */
@@ -20,7 +21,7 @@ typedef struct LuaLoopFrame {
   CallInfo *call;
   StkId base;
   LClosure *closure;
-  const Instruction *entry;
+  const Instruction *entry;  /* entry, replaced by a committed side exit's continuation */
   NativeStackContext *detached;
   unsigned bounded;
   enum LuaLoopAccess access;
@@ -343,12 +344,40 @@ LUAI_FUNC int luaD_tryloopopen (LuaLoopFrame *frame, StkId function,
                                 unsigned offset);
 LUAI_FUNC int luaD_tryloopvalue (LuaLoopFrame *frame, StkId function,
                                   unsigned offset);
+LUAI_FUNC int luaD_tryloopactivation (LuaLoopFrame *frame, StkId function,
+                                      unsigned offset);
 
-l_sinline uintptr_t luaJ_calltarget (unsigned flags, unsigned inputs,
-                                     unsigned results) {
+/* Select the activation helper only at a possible constructor/consumer
+** site. The live call targets and the intervening effects are checked
+** when the helper actually runs. */
+l_sinline int luaJ_activationconsumer (const Proto *p, const Instruction *at) {
+  const Instruction *end = p->code + p->sizecode;
+  unsigned slot = GETARG_A(*at);
+  if (slot == 0) return 0;
+  for (const Instruction *pc = at + 1;
+       pc < end && pc - at <= LUA_NATIVE_CALL_WORDS; ++pc) {
+    OpCode op = GET_OPCODE(*pc);
+    if (op == OP_CALL)
+      return cast_uint(GETARG_A(*pc)) == slot - 1 &&
+             GETARG_B(*pc) >= 2 && GETARG_C(*pc) >= 3;
+    if (op == OP_TAILCALL || op == OP_RETURN || op == OP_RETURN0 ||
+        op == OP_RETURN1) return 0;
+  }
+  return 0;
+}
+
+l_sinline uintptr_t luaJ_calltarget (const Proto *p, const Instruction *at,
+                                     unsigned flags, unsigned inputs, unsigned results) {
   if (inputs == 0 && (results == 1 || results == 2))
     return cast(uintptr_t, luaD_tryloopopen);
   if (inputs != 0 && results == 1) return cast(uintptr_t, luaD_tryloopcall);
+#if !defined(HARDSTACKTESTS)
+  if (inputs == 2 && results == 2 && luaJ_activationconsumer(p,at))
+    return cast(uintptr_t, luaD_tryloopactivation);
+#else
+  UNUSED(p);
+  UNUSED(at);
+#endif
   /* Keep loops with table access on one result helper. Their working
   ** set already includes layout checks and storage admission. */
   if ((flags & LUA_LOOP_STACK_ONLY) && inputs != 0 && inputs <= 3 && results == 2)

@@ -97,6 +97,22 @@ end
 pass(resume, 19)
 pass(consume, 23)
 
+-- A compiled loop must resume after the whole read-only region. When a
+-- consumer exposes the handle instead, it needs the original live thread.
+local function sum_resumes(make, use)
+  local total = 0
+  for i = 1, 200 do
+    local ok, value = use(make(identity), i + 1)
+    assert(ok)
+    total = total + value
+  end
+  return total
+end
+for _ = 1, 20 do
+  assert(sum_resumes(create, resume) == 20300)
+  assert(sum_resumes(create, consume) == 4600)
+end
+
 local creates, resumes = 0, 0
 debug.sethook(function()
   local f = debug.getinfo(2, 'f').func
